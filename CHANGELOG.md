@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.1.1
+
+- Fix: script reported version 2.0.0 (constant not bumped in 2.1.0).
+
 ## 2.1.0
 
 - **Power trace (flight recorder):** one CSV line per second (configurable)
