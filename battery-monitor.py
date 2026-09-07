@@ -91,6 +91,11 @@ DEFAULT_CONFIG = {
         "low_percent": 10,
         "confirm_seconds": 30,
         "clear_percent": 25,
+        # PiPower 5 raises its own shutdown request from a voltage-derived
+        # percentage, which dips under load transients (a backlight step at
+        # 20-30 % is enough).  The request must persist this long, on
+        # battery power, before it is honoured.
+        "request_confirm_seconds": 10,
     },
     "notifications": {
         "enable": True,
@@ -108,6 +113,16 @@ DEFAULT_CONFIG = {
     },
     "pipower5": {
         "battery_capacity_wh": 59.2,
+    },
+    "trace": {
+        # Power flight recorder: one CSV line per interval with the UPS
+        # readings and the Pi 5 PMIC's own 5 V input voltage, flushed to
+        # disk each line so it survives a sudden power loss.
+        "enable": True,
+        "interval_s": 1,
+        "path": "~/.local/state/battery-monitor/trace.csv",
+        "max_mb": 8,
+        "keep": 3,
     },
     "mqtt": {
         "enable": False,
@@ -792,39 +807,237 @@ class PowerSaver:
 # Shutdown Guard
 # ═══════════════════════════════════════════════════════════════
 
-class ShutdownGuard:
-    """Auto-shutdown with hysteresis when battery is critically low."""
+# ═══════════════════════════════════════════════════════════════
+# Power Trace (flight recorder)
+# ═══════════════════════════════════════════════════════════════
+
+TRACE_COLUMNS = [
+    "time", "event", "ac", "pct", "bat_mv", "bat_ma", "out_mv", "out_ma",
+    "in_mv", "in_ma", "charging", "shutdown_req", "pmic_5v", "throttled",
+]
+
+
+class PowerTrace:
+    """Append one line per interval to a CSV file, fsync'd, so that the
+    seconds before a sudden power loss are on disk afterwards.  Uses the
+    readings the backend already took (no extra I2C traffic) plus the
+    Pi 5 PMIC's EXT5V_V reading and get_throttled from vcgencmd."""
 
     def __init__(self, cfg):
-        self._trip_start = None
-        self._tripped = False
+        self._last_write = 0.0
+        self._last_data = None
+        self._pmic_ok = True
+        self._pmic_retry_at = 0.0
+        self._fh = None
         self.update_config(cfg)
+
+    def update_config(self, cfg):
+        tr = cfg.get("trace", {})
+        self.enabled = bool(tr.get("enable", True))
+        self.interval = max(0.2, float(tr.get("interval_s", 1)))
+        self.path = os.path.expanduser(
+            tr.get("path", "~/.local/state/battery-monitor/trace.csv"))
+        self.max_bytes = int(float(tr.get("max_mb", 8)) * 1024 * 1024)
+        self.keep = max(0, int(tr.get("keep", 3)))
+        self._close()
+
+    def _close(self):
+        if self._fh:
+            try:
+                self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
+
+    def _open(self):
+        if self._fh:
+            return True
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            new = not os.path.exists(self.path) or os.path.getsize(self.path) == 0
+            self._fh = open(self.path, "a", buffering=1)
+            if new:
+                self._fh.write(",".join(TRACE_COLUMNS) + "\n")
+                self._fh.flush()
+            return True
+        except Exception as e:
+            print(f"trace: cannot open {self.path}: {e}", file=sys.stderr)
+            self.enabled = False
+            return False
+
+    def _rotate_if_needed(self):
+        try:
+            if os.path.getsize(self.path) < self.max_bytes:
+                return
+        except OSError:
+            return
+        self._close()
+        try:
+            for i in range(self.keep, 0, -1):
+                src = f"{self.path}.{i - 1}" if i > 1 else self.path
+                dst = f"{self.path}.{i}"
+                if os.path.exists(src):
+                    os.replace(src, dst)
+            if self.keep == 0:
+                os.remove(self.path)
+        except Exception:
+            pass
+
+    def _pmic(self):
+        """EXT5V_V (the 5 V feeding the Pi 5, as its PMIC sees it) and the
+        throttled flags.  Returns (volts or "", throttled hex or "")."""
+        now = time.time()
+        if not self._pmic_ok and now < self._pmic_retry_at:
+            return "", ""
+        volts, thr = "", ""
+        try:
+            out = subprocess.run(["vcgencmd", "pmic_read_adc"],
+                                 capture_output=True, text=True, timeout=2).stdout
+            for line in out.splitlines():
+                if "EXT5V_V" in line:
+                    volts = line.split("=")[-1].strip().rstrip("V")
+                    break
+            out = subprocess.run(["vcgencmd", "get_throttled"],
+                                 capture_output=True, text=True, timeout=2).stdout
+            if "=" in out:
+                thr = out.strip().split("=")[-1]
+            self._pmic_ok = True
+        except Exception:
+            self._pmic_ok = False
+            self._pmic_retry_at = now + 60
+        return volts, thr
+
+    @staticmethod
+    def _fmt(v):
+        if v is None:
+            return ""
+        if isinstance(v, bool):
+            return "1" if v else "0"
+        return str(v)
+
+    def _write(self, data, event):
+        if not self._open():
+            return
+        volts, thr = self._pmic()
+        row = [
+            time.strftime("%Y-%m-%dT%H:%M:%S") + f".{int((time.time() % 1) * 10)}",
+            event or "",
+            self._fmt(data.get("ac_power")),
+            self._fmt(data.get("bat_percent")),
+            self._fmt(data.get("battery_voltage_mv")),
+            self._fmt(data.get("battery_current_ma")),
+            self._fmt(int(round(data["vout_volts"] * 1000)) if data.get("vout_volts") is not None else None),
+            self._fmt(data.get("output_current_ma")),
+            self._fmt(data.get("input_voltage_mv")),
+            self._fmt(data.get("input_current_ma")),
+            self._fmt(data.get("is_charging")),
+            self._fmt(data.get("shutdown_request")),
+            volts, thr,
+        ]
+        try:
+            self._fh.write(",".join(row) + "\n")
+            self._fh.flush()
+            os.fsync(self._fh.fileno())
+        except Exception as e:
+            print(f"trace: write failed: {e}", file=sys.stderr)
+            self._close()
+        self._rotate_if_needed()
+
+    def record(self, data):
+        """Called on every backend read; writes at most once per interval."""
+        if not self.enabled or data is None:
+            return
+        self._last_data = data
+        now = time.time()
+        if now - self._last_write >= self.interval:
+            self._last_write = now
+            self._write(data, None)
+
+    def mark(self, event):
+        """Write a line immediately with an event marker (shutdown guard)."""
+        if not self.enabled or self._last_data is None:
+            return
+        self._write(self._last_data, event.replace(",", ";"))
+
+
+def _journal(msg):
+    """Log to stderr and to the system journal (survives a shutdown)."""
+    print(msg, file=sys.stderr)
+    try:
+        subprocess.run(["logger", "-t", "battery-monitor", msg],
+                       check=False, timeout=5)
+    except Exception:
+        pass
+
+
+class ShutdownGuard:
+    """Auto-shutdown with hysteresis when battery is critically low.
+
+    Two inputs, both confirmed over time and only on battery power:
+      - our own percentage reading below low_percent for confirm_seconds;
+      - the PiPower 5's shutdown request (register 20) present for
+        request_confirm_seconds.  The UPS derives that request from its
+        internal voltage-based percentage, which sags momentarily under
+        load steps, so a single sample must never shut the machine down.
+    """
+
+    def __init__(self, cfg, on_event=None):
+        self._trip_start = None
+        self._req_start = None
+        self._tripped = False
+        self._on_event = on_event      # e.g. PowerTrace.mark
+        self.update_config(cfg)
+
+    def _event(self, msg):
+        _journal(msg)
+        if self._on_event:
+            try:
+                self._on_event(msg)
+            except Exception:
+                pass
+
+    def _shutdown(self, reason):
+        self._tripped = True
+        self._event(f"Shutdown: {reason} - running: {self.command}")
+        os.system(self.command)
 
     def tick(self, data):
         if not self.enabled or data is None:
             return
-        # PiPower5: honor its own shutdown request immediately
-        if data.get("shutdown_request", 0) != 0:
-            print("PiPower5 shutdown request received", file=sys.stderr)
-            os.system(self.command)
-            return
+        now = time.time()
+        on_ac = bool(data.get("ac_power"))
+        pct = data.get("bat_percent", -1)
+
         if self._tripped:
-            if data["bat_percent"] >= self.clear_pct:
+            if pct >= self.clear_pct:
                 self._tripped = False
             return
-        critical = (
-            data["bat_percent"] <= self.low_pct
-            and not data["ac_power"]
-        )
-        now = time.time()
+
+        # PiPower 5 shutdown request: confirm it persists, on battery.
+        req = data.get("shutdown_request", 0) or 0
+        if req and not on_ac:
+            if self._req_start is None:
+                self._req_start = now
+                self._event(f"PiPower5 shutdown request {req} at {pct}% "
+                            f"({data.get('battery_voltage_mv', '?')} mV); "
+                            f"confirming for {self.req_confirm_s}s")
+            elif now - self._req_start >= self.req_confirm_s:
+                self._shutdown(f"PiPower5 request {req} persisted "
+                               f"{self.req_confirm_s}s at {pct}%")
+                return
+        else:
+            if self._req_start is not None:
+                self._event("PiPower5 shutdown request cleared "
+                            f"after {now - self._req_start:.1f}s; ignored")
+            self._req_start = None
+
+        # Our own threshold, confirmed over confirm_seconds.
+        critical = (pct <= self.low_pct) and not on_ac
         if critical:
             if self._trip_start is None:
                 self._trip_start = now
             elif now - self._trip_start >= self.confirm_s:
-                self._tripped = True
-                print(f"Shutdown: battery at {data['bat_percent']}%",
-                      file=sys.stderr)
-                os.system(self.command)
+                self._shutdown(f"battery at {pct}% for {self.confirm_s}s")
         else:
             self._trip_start = None
 
@@ -834,6 +1047,7 @@ class ShutdownGuard:
         self.low_pct = int(sd.get("low_percent", 10))
         self.confirm_s = int(sd.get("confirm_seconds", 30))
         self.clear_pct = int(sd.get("clear_percent", 25))
+        self.req_confirm_s = int(sd.get("request_confirm_seconds", 10))
         self.command = sd.get(
             "command",
             'sudo /sbin/shutdown -h now "UPS low battery"'
@@ -1545,7 +1759,8 @@ class BatteryTray:
         self.backend = create_backend(self.cfg)
         print(f"  UPS: {self.backend.get_type_name()}", file=sys.stderr)
 
-        self.guard = ShutdownGuard(self.cfg)
+        self.trace = PowerTrace(self.cfg)
+        self.guard = ShutdownGuard(self.cfg, on_event=self.trace.mark)
         self.mqtt = MQTTPublisher(self.cfg)
         self.power = PowerSaver(self.cfg)
         self._cached_refresh_hz = get_current_refresh_rate()
@@ -1633,6 +1848,7 @@ class BatteryTray:
             d = self.backend.read_status()
             if d:
                 self.data = d
+                self.trace.record(d)
                 self.guard.tick(d)
                 self.mqtt.publish(d)
                 self.power.tick(d)
@@ -1754,6 +1970,7 @@ class BatteryTray:
         self.cfg = new_cfg
         if save_config(new_cfg):
             self.guard.update_config(new_cfg)
+            self.trace.update_config(new_cfg)
             self.mqtt.update_config(new_cfg)
             self.power.update_config(new_cfg)
             self.power.apply_refresh_rate()

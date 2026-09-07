@@ -151,6 +151,16 @@ power_saver:
 pipower5:
   battery_capacity_wh: 59.2  # For runtime estimation
 
+shutdown:                    # (PiPower 5) its own shutdown request must
+  request_confirm_seconds: 10  # persist this long, on battery, to be honoured
+
+trace:
+  enable: true               # Power flight recorder (see below)
+  interval_s: 1
+  path: ~/.local/state/battery-monitor/trace.csv
+  max_mb: 8                  # Rotate at this size
+  keep: 3                    # Rotated files to keep
+
 mqtt:
   enable: false          # Set true to publish to MQTT
   host: 127.0.0.1
@@ -173,6 +183,30 @@ sudo nano /etc/battery-monitor/battery.conf
 
 Change `port:` to `/dev/ttyUSB0` (or whichever device), then restart the tray.
 PiPower 5 users do not need to configure a serial port.
+
+### Power trace (flight recorder)
+
+When `trace.enable` is on, battery-monitor appends one CSV line per
+`interval_s` to `trace.csv` with the readings it already takes, plus the
+Pi 5 PMIC's own view of its 5 V input (`pmic_5v`, from
+`vcgencmd pmic_read_adc`) and the `get_throttled` flags. Every line is
+flushed and fsync'd, so after a sudden power loss the last seconds are on
+disk. Columns:
+
+```
+time,event,ac,pct,bat_mv,bat_ma,out_mv,out_ma,in_mv,in_ma,charging,shutdown_req,pmic_5v,throttled
+```
+
+Shutdown-guard decisions appear as `event` lines. To read the end of the
+trace after an unexpected shutdown:
+
+```bash
+tail -n 40 ~/.local/state/battery-monitor/trace.csv
+```
+
+A hard power loss shows `bat_mv` or `pmic_5v` collapsing with no event
+line; an orderly shutdown shows a `Shutdown:` event. At one line per
+second the file grows about 6 MB/day; rotation keeps disk use bounded.
 
 ### Battery capacity calibration (PiPower 5)
 
@@ -203,6 +237,7 @@ Re-calibrate periodically for accurate estimates.
 | `/etc/sudoers.d/battery-monitor` | Passwordless shutdown |
 | `/etc/battery-monitor/battery.conf` | Configuration |
 | `$XDG_RUNTIME_DIR/battery-monitor-status.json` | Live UPS status (for external tools) |
+| `~/.local/state/battery-monitor/trace.csv` | Power trace (flight recorder), rotated |
 
 ## Advanced: Hardware Power Tuning
 

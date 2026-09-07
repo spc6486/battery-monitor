@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.1.0
+
+- **Power trace (flight recorder):** one CSV line per second (configurable)
+  with the UPS readings — battery voltage/current, output voltage/current,
+  input, percentage, charging, shutdown request — plus the Pi 5 PMIC's own
+  5 V input voltage (`vcgencmd pmic_read_adc` EXT5V_V) and `get_throttled`
+  flags. Each line is fsync'd so the seconds before a sudden power loss are
+  on disk afterwards; rotated at 8 MB, 3 files kept. Shutdown-guard events
+  (request seen, cleared, shutdown) are written as marker lines. Default
+  `~/.local/state/battery-monitor/trace.csv`; `trace:` section in the config.
+
+- **Fix:** the PiPower 5 `shutdown_request` register was honoured on a
+  single reading, with no confirmation and no check for external power.
+  The UPS derives that request from its own voltage-based percentage,
+  which sags under load transients (a backlight step at 20-30 % charge
+  was enough), so the Pi shut down cleanly with hours of runtime left.
+  The request now has to persist for `request_confirm_seconds` (default
+  10 s) on battery power before the shutdown command runs; a request that
+  clears is logged and ignored.
+- Shutdown decisions are logged to the system journal (`logger -t
+  battery-monitor`) as well as stderr, so the reason survives the reboot.
+
 ## 2.0.0
 
 - **Dual UPS support:** auto-detects SunFounder PiPower 5 (I2C) or MakerFocus V3/V3P (UART)
