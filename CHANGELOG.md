@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.2.1
+
+- **Fix (safety):** the low-percentage shutdown path could fire on an
+  uncalibrated coulomb counter. A fresh install starts the counter from the
+  pack voltage, which reads far below the true charge until the first full
+  charge; with the 10 % threshold that would have shut the machine down
+  shortly after switching to battery. The percentage path now also requires
+  the load-corrected pack voltage to be at or below `shutdown.low_volts`
+  (default 7.00 V); a disagreement is logged instead of acted on. The UPS's
+  own LOW_VOLTAGE request remains the hardware backstop, unchanged.
+- The counter records whether it has seen an anchor (`calibrated` in
+  soc.json, `soc_calibrated` in the status file); Settings shows "gauge not
+  yet calibrated" until then.
+- Fix: a shutdown could be issued repeatedly while a UPS request was still
+  active (the percentage hysteresis cleared the trip). The trip now holds
+  while the request is present, and the percentage/voltage disagreement is
+  logged at most once every ten minutes.
+
 ## 2.2.0
 
 - **Honest state of charge (PiPower 5):** the UPS's own percentage is a

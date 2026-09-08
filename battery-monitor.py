@@ -51,7 +51,7 @@ except ImportError:
 # ═══════════════════════════════════════════════════════════════
 
 APP_ID = "battery-monitor"
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 CONFIG_PATH = "/etc/battery-monitor/battery.conf"
 POWEROFF_HELPER = "/opt/battery-monitor/power-off-on-halt.sh"
 
@@ -112,6 +112,11 @@ DEFAULT_CONFIG = {
         # 20-30 % is enough).  The request must persist this long, on
         # battery power, before it is honoured.
         "request_confirm_seconds": 10,
+        # The percentage path may only shut down when the pack voltage
+        # agrees.  A coulomb counter that has not yet seen a full charge
+        # (fresh install, or a restart mid-cycle) can read far too low, and
+        # must never be able to power the machine off on its own.
+        "low_volts": 7.00,
     },
     "notifications": {
         "enable": True,
@@ -543,6 +548,7 @@ class SocEstimator:
         self.capacity_ah = float(capacity_ah)
         self.q_ah = None                    # charge above empty
         self._since_empty = None            # Ah accumulated since the last empty anchor
+        self.calibrated = False             # True once an anchor has been seen
         self._ema = None
         self._last_t = None
         self._last_save = 0.0
@@ -563,6 +569,7 @@ class SocEstimator:
             if st.get("q_ah") is not None:
                 self.q_ah = float(st["q_ah"])
             self._since_empty = st.get("since_empty_ah")
+            self.calibrated = bool(st.get("calibrated", False))
         except Exception:
             pass
 
@@ -578,7 +585,8 @@ class SocEstimator:
             tmp = self.state_path + ".tmp"
             with open(tmp, "w") as f:
                 json.dump({"q_ah": self.q_ah, "capacity_ah": self.capacity_ah,
-                           "since_empty_ah": self._since_empty, "time": now}, f)
+                           "since_empty_ah": self._since_empty,
+                           "calibrated": self.calibrated, "time": now}, f)
             os.replace(tmp, self.state_path)
         except Exception:
             pass
@@ -626,12 +634,14 @@ class SocEstimator:
             self.q_ah = 0.0
             self._since_empty = 0.0
             self._ema = 0.0                     # anchors snap the reading
+            self.calibrated = True
         elif full:
             if self._since_empty is not None and self._since_empty > 0.5 * self.capacity_ah:
                 self.capacity_ah = 0.7 * self.capacity_ah + 0.3 * self._since_empty
             self.q_ah = self.capacity_ah
             self._since_empty = None
             self._ema = 100.0
+            self.calibrated = True
         else:
             # Lightly loaded and far from the count: let the voltage pull it back slowly.
             soc_cc = self.q_ah / self.capacity_ah * 100.0
@@ -787,6 +797,7 @@ class PiPower5Backend(UPSBackend):
                 "shutdown_request": shutdown_req,
                 "ups_percent": ups_pct,          # PiPower 5's own (voltage-linear) figure
                 "ocv_mv": ocv_mv,                # load-corrected pack voltage behind bat_percent
+                "soc_calibrated": (self._soc.calibrated if self._soc else None),
                 "timestamp": int(time.time()),
             }
         except Exception as e:
@@ -1194,6 +1205,7 @@ class ShutdownGuard:
         self._trip_start = None
         self._req_start = None
         self._tripped = False
+        self._disagree_logged = 0.0
         self._on_event = on_event      # e.g. PowerTrace.mark
         self.update_config(cfg)
 
@@ -1216,14 +1228,16 @@ class ShutdownGuard:
         now = time.time()
         on_ac = bool(data.get("ac_power"))
         pct = data.get("bat_percent", -1)
+        req = data.get("shutdown_request", 0) or 0
 
         if self._tripped:
-            if pct >= self.clear_pct:
+            # Stay tripped while the UPS is still asking; the percentage path
+            # clears once the battery has recovered past clear_percent.
+            if not req and pct >= self.clear_pct:
                 self._tripped = False
             return
 
         # PiPower 5 shutdown request: confirm it persists, on battery.
-        req = data.get("shutdown_request", 0) or 0
         if req and not on_ac:
             if self._req_start is None:
                 self._req_start = now
@@ -1241,13 +1255,31 @@ class ShutdownGuard:
                             f"after {now - self._req_start:.1f}s; ignored")
             self._req_start = None
 
-        # Our own threshold, confirmed over confirm_seconds.
-        critical = (pct <= self.low_pct) and not on_ac
+        # Our own threshold, confirmed over confirm_seconds.  The pack voltage
+        # must agree: an uncalibrated or drifted coulomb counter must not be
+        # able to shut the machine down on its own.  (The UPS's own
+        # LOW_VOLTAGE request above remains the hardware backstop.)
+        ocv_mv = data.get("ocv_mv")
+        volts_ok = True
+        if ocv_mv is not None:
+            volts_ok = (ocv_mv / 1000.0) <= self.low_volts
+            if (pct <= self.low_pct) and not on_ac and not volts_ok:
+                if now - self._disagree_logged >= 600:      # at most every 10 min
+                    self._disagree_logged = now
+                    self._event(f"battery reads {pct}% but pack is at "
+                                f"{ocv_mv / 1000.0:.2f} V (> {self.low_volts:.2f} V); "
+                                f"not shutting down"
+                                + ("" if data.get("soc_calibrated", True) else
+                                   " - charge to full once to calibrate the gauge"))
+            elif volts_ok:
+                self._disagree_logged = 0.0
+        critical = (pct <= self.low_pct) and not on_ac and volts_ok
         if critical:
             if self._trip_start is None:
                 self._trip_start = now
             elif now - self._trip_start >= self.confirm_s:
-                self._shutdown(f"battery at {pct}% for {self.confirm_s}s")
+                self._shutdown(f"battery at {pct}% and "
+                               f"{(ocv_mv or 0) / 1000.0:.2f} V for {self.confirm_s}s")
         else:
             self._trip_start = None
 
@@ -1258,6 +1290,7 @@ class ShutdownGuard:
         self.confirm_s = int(sd.get("confirm_seconds", 30))
         self.clear_pct = int(sd.get("clear_percent", 25))
         self.req_confirm_s = int(sd.get("request_confirm_seconds", 10))
+        self.low_volts = float(sd.get("low_volts", 7.00))
         self.command = sd.get(
             "command",
             'sudo /sbin/shutdown -h now "UPS low battery"'
@@ -1489,10 +1522,12 @@ class BatterySettingsWindow(Gtk.Window):
                                if bat_v else "—")
             row += 1
             ocv = d.get("ocv_mv")
+            cal = d.get("soc_calibrated")
+            cal_str = "" if cal or cal is None else ", gauge not yet calibrated"
             self._add_info_row(st_grid, row, "Charge:",
                                f"{d.get('bat_percent', '?')}% "
                                f"(OCV {ocv / 1000.0:.2f} V; UPS reports "
-                               f"{d.get('ups_percent', '?')}%)"
+                               f"{d.get('ups_percent', '?')}%{cal_str})"
                                if ocv else f"{d.get('bat_percent', '?')}%")
             row += 1
             self._poweroff_label = Gtk.Label(xalign=0)

@@ -158,6 +158,8 @@ pipower5:
 
 shutdown:                    # (PiPower 5) its own shutdown request must
   request_confirm_seconds: 10  # persist this long, on battery, to be honoured
+  low_volts: 7.00              # ... and the low_percent path also requires
+                               # the pack to be at or below this (load-corrected)
 
 trace:
   enable: true               # Power flight recorder (see below)
@@ -224,7 +226,12 @@ load-corrected voltage reaches `empty_volts`) and at 100 % when charging
 completes, and learns the pack's real capacity from each full cycle
 (`~/.local/state/battery-monitor/soc.json`). The published `bat_percent`
 and runtime estimate use it; the raw UPS figure is kept as `ups_percent`.
-After a fresh install the first cycle or two calibrate the capacity.
+After a fresh install the counter starts from the pack voltage and reads
+low until the first full charge sets the 100 % anchor; Settings shows "gauge
+not yet calibrated" until then, and the low-percentage shutdown path is held
+back by `shutdown.low_volts` so an uncalibrated gauge cannot power the
+machine off. The UPS's own LOW_VOLTAGE request is unaffected and remains the
+backstop.
 
 ### Full power-off on shutdown (Raspberry Pi 5)
 
