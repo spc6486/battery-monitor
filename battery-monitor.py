@@ -51,7 +51,7 @@ except ImportError:
 # ═══════════════════════════════════════════════════════════════
 
 APP_ID = "battery-monitor"
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 CONFIG_PATH = "/etc/battery-monitor/battery.conf"
 POWEROFF_HELPER = "/opt/battery-monitor/power-off-on-halt.sh"
 
@@ -144,6 +144,10 @@ DEFAULT_CONFIG = {
         "empty_volts": 6.80,
         "full_volts": 8.40,
         "soc_smoothing_samples": 20,
+        # After a gap longer than this (the machine was off, and the UPS may
+        # have charged the pack meanwhile) the counter restarts from the
+        # pack voltage instead of the saved count.
+        "soc_resume_gap_seconds": 600,
     },
     "trace": {
         # Power flight recorder: one CSV line per interval with the UPS
@@ -538,17 +542,20 @@ class SocEstimator:
     ]
 
     def __init__(self, r_ohm=0.23, empty_v=6.80, full_v=8.40, smoothing=20,
-                 capacity_ah=8.0, state_path=None, clock=time.time):
+                 capacity_ah=8.0, state_path=None, clock=time.time,
+                 resume_gap_s=600):
         self.r_ohm = float(r_ohm)
         self.empty_v = float(empty_v)
         self.full_v = float(full_v)
         self.smoothing = max(1, int(smoothing))
+        self.resume_gap_s = float(resume_gap_s)
         self.state_path = state_path
         self._clock = clock
         self.capacity_ah = float(capacity_ah)
         self.q_ah = None                    # charge above empty
         self._since_empty = None            # Ah accumulated since the last empty anchor
         self.calibrated = False             # True once an anchor has been seen
+        self._saved_t = None                # when the state file was written
         self._ema = None
         self._last_t = None
         self._last_save = 0.0
@@ -570,6 +577,7 @@ class SocEstimator:
                 self.q_ah = float(st["q_ah"])
             self._since_empty = st.get("since_empty_ah")
             self.calibrated = bool(st.get("calibrated", False))
+            self._saved_t = st.get("time")
         except Exception:
             pass
 
@@ -614,10 +622,21 @@ class SocEstimator:
         soc_ocv = self.ocv_percent(ocv_v)
         i_a = bat_ma / 1000.0                       # positive = charging
 
-        # First reading, or a long gap (restart, sleep): start from the voltage.
-        if self.q_ah is None or self._last_t is None or now - self._last_t > 120:
-            if self.q_ah is None or now - (self._last_t or 0) > 6 * 3600:
+        # Decide how to start.  A short gap (the app restarted) continues the
+        # saved count; a long one (the machine was off, and the UPS may have
+        # charged the pack meanwhile) has to re-seed from the voltage, which
+        # is all we can know after the fact.
+        if self._last_t is None:                       # first reading in this process
+            gap = (now - self._saved_t) if self._saved_t else None
+            if self.q_ah is None or gap is None or not (0 <= gap <= self.resume_gap_s):
                 self.q_ah = soc_ocv / 100.0 * self.capacity_ah
+                self._ema = None
+                self._since_empty = None               # the cycle was interrupted
+            self._last_t = now
+        elif now - self._last_t > 120:                 # a stall within this process
+            if now - self._last_t > self.resume_gap_s:
+                self.q_ah = soc_ocv / 100.0 * self.capacity_ah
+                self._since_empty = None
             self._last_t = now
         dt = now - self._last_t
         self._last_t = now
@@ -857,6 +876,7 @@ def create_backend(cfg):
                 full_v=pp.get("full_volts", 8.40),
                 smoothing=pp.get("soc_smoothing_samples", 20),
                 capacity_ah=cap_wh / 7.4,
+                resume_gap_s=pp.get("soc_resume_gap_seconds", 600),
                 state_path=os.path.expanduser("~/.local/state/battery-monitor/soc.json"),
             )
         return be

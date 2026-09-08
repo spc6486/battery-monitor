@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.2.2
+
+- **Fix:** the coulomb counter discarded its saved state on every restart.
+  The timestamp in `soc.json` was written but never read back, so the
+  counter always restarted from the pack voltage. It now continues the
+  saved count when the gap is short (`pipower5.soc_resume_gap_seconds`,
+  default 600 s) and re-seeds from voltage only after a longer one, when
+  the machine may have been off while the UPS carried on charging.
+
 ## 2.2.1
 
 - **Fix (safety):** the low-percentage shutdown path could fire on an

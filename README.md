@@ -155,6 +155,7 @@ pipower5:
   empty_volts: 6.80          # Load-corrected pack voltage at 0 %
   full_volts: 8.40           # ... at 100 %
   soc_smoothing_samples: 20
+  soc_resume_gap_seconds: 600  # Longer gaps restart the count from voltage
 
 shutdown:                    # (PiPower 5) its own shutdown request must
   request_confirm_seconds: 10  # persist this long, on battery, to be honoured
@@ -226,6 +227,10 @@ load-corrected voltage reaches `empty_volts`) and at 100 % when charging
 completes, and learns the pack's real capacity from each full cycle
 (`~/.local/state/battery-monitor/soc.json`). The published `bat_percent`
 and runtime estimate use it; the raw UPS figure is kept as `ups_percent`.
+A restart continues the saved count if the gap was short; after a longer
+one (the machine was off while the UPS kept charging) the count restarts
+from the pack voltage, since nothing else can be known after the fact.
+
 After a fresh install the counter starts from the pack voltage and reads
 low until the first full charge sets the 100 % anchor; Settings shows "gauge
 not yet calibrated" until then, and the low-percentage shutdown path is held
