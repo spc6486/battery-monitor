@@ -51,8 +51,24 @@ except ImportError:
 # ═══════════════════════════════════════════════════════════════
 
 APP_ID = "battery-monitor"
-VERSION = "2.1.1"
+VERSION = "2.2.0"
 CONFIG_PATH = "/etc/battery-monitor/battery.conf"
+POWEROFF_HELPER = "/opt/battery-monitor/power-off-on-halt.sh"
+
+
+def power_off_on_halt_state():
+    """True/False for the Pi 5 bootloader's POWER_OFF_ON_HALT, None if unknown."""
+    try:
+        r = subprocess.run(["sudo", POWEROFF_HELPER, "status"],
+                           capture_output=True, text=True, timeout=20)
+        out = r.stdout.strip()
+        if out == "1":
+            return True
+        if out == "0":
+            return False
+    except Exception:
+        pass
+    return None
 
 # Status file for external consumers (e.g. serial bridge)
 _runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
@@ -113,6 +129,16 @@ DEFAULT_CONFIG = {
     },
     "pipower5": {
         "battery_capacity_wh": 59.2,
+        # State of charge: coulomb counting of the reported battery current,
+        # anchored at 0 % (PiPower 5 LOW_VOLTAGE request / empty_volts OCV)
+        # and 100 % (charge complete at full_volts), with the learned
+        # capacity kept in ~/.local/state/battery-monitor/soc.json.  The
+        # PiPower 5's own figure is a straight line from 6.0 V to 8.4 V.
+        "soc_from_voltage": True,
+        "internal_resistance_ohm": 0.23,
+        "empty_volts": 6.80,
+        "full_volts": 8.40,
+        "soc_smoothing_samples": 20,
     },
     "trace": {
         # Power flight recorder: one CSV line per interval with the UPS
@@ -484,6 +510,147 @@ class V3PBackend(UPSBackend):
         }
 
 
+class SocEstimator:
+    """State of charge for a 2S lithium pack: coulomb counting anchored by
+    voltage.
+
+    The PiPower 5's own percentage is a straight line from 6.0 V to 8.4 V,
+    uncompensated for load, so it overstates charge below ~7.2 V and jumps
+    with current.  Here the battery current the UPS reports is integrated
+    (charge in, charge out) and anchored at the two points that are
+    trustworthy: 0 % when the UPS issues its LOW_VOLTAGE shutdown request
+    (or the load-corrected voltage reaches empty_volts), 100 % when charging
+    completes at full_volts.  A full cycle between the anchors updates the
+    learned capacity.  Between anchors the open-circuit-voltage curve only
+    nudges the count when the pack is lightly loaded and the two disagree.
+    State (charge, learned capacity) is kept on disk across restarts.
+    """
+
+    _CELL_CURVE = [
+        (4.20, 100), (4.11, 90), (4.02, 80), (3.95, 70), (3.87, 60),
+        (3.84, 50), (3.80, 40), (3.77, 30), (3.73, 20), (3.68, 10),
+        (3.58, 5), (3.40, 0),
+    ]
+
+    def __init__(self, r_ohm=0.23, empty_v=6.80, full_v=8.40, smoothing=20,
+                 capacity_ah=8.0, state_path=None, clock=time.time):
+        self.r_ohm = float(r_ohm)
+        self.empty_v = float(empty_v)
+        self.full_v = float(full_v)
+        self.smoothing = max(1, int(smoothing))
+        self.state_path = state_path
+        self._clock = clock
+        self.capacity_ah = float(capacity_ah)
+        self.q_ah = None                    # charge above empty
+        self._since_empty = None            # Ah accumulated since the last empty anchor
+        self._ema = None
+        self._last_t = None
+        self._last_save = 0.0
+        lo, hi = 3.40 * 2, 4.20 * 2
+        self._curve = sorted(((v * 2 - lo) / (hi - lo) * (self.full_v - self.empty_v) + self.empty_v, pct)
+                             for v, pct in self._CELL_CURVE)
+        self._load_state()
+
+    # ---- persistence ----
+    def _load_state(self):
+        if not self.state_path:
+            return
+        try:
+            with open(self.state_path) as f:
+                st = json.load(f)
+            if 0 < st.get("capacity_ah", 0) < 100:
+                self.capacity_ah = float(st["capacity_ah"])
+            if st.get("q_ah") is not None:
+                self.q_ah = float(st["q_ah"])
+            self._since_empty = st.get("since_empty_ah")
+        except Exception:
+            pass
+
+    def _save_state(self, force=False):
+        if not self.state_path:
+            return
+        now = self._clock()
+        if not force and now - self._last_save < 60:
+            return
+        self._last_save = now
+        try:
+            os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
+            tmp = self.state_path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"q_ah": self.q_ah, "capacity_ah": self.capacity_ah,
+                           "since_empty_ah": self._since_empty, "time": now}, f)
+            os.replace(tmp, self.state_path)
+        except Exception:
+            pass
+
+    # ---- voltage model ----
+    def ocv(self, bat_mv, bat_ma):
+        return bat_mv / 1000.0 - (bat_ma / 1000.0) * self.r_ohm
+
+    def ocv_percent(self, ocv_v):
+        pts = self._curve
+        if ocv_v <= pts[0][0]:
+            return 0.0
+        if ocv_v >= pts[-1][0]:
+            return 100.0
+        for (v0, p0), (v1, p1) in zip(pts, pts[1:]):
+            if v0 <= ocv_v <= v1:
+                return p0 + (p1 - p0) * (ocv_v - v0) / (v1 - v0)
+        return 0.0
+
+    # ---- update ----
+    def update(self, bat_mv, bat_ma, on_ac, charging, shutdown_req=0):
+        """Returns (percent 0..100, ocv_mv)."""
+        now = self._clock()
+        ocv_v = self.ocv(bat_mv, bat_ma)
+        soc_ocv = self.ocv_percent(ocv_v)
+        i_a = bat_ma / 1000.0                       # positive = charging
+
+        # First reading, or a long gap (restart, sleep): start from the voltage.
+        if self.q_ah is None or self._last_t is None or now - self._last_t > 120:
+            if self.q_ah is None or now - (self._last_t or 0) > 6 * 3600:
+                self.q_ah = soc_ocv / 100.0 * self.capacity_ah
+            self._last_t = now
+        dt = now - self._last_t
+        self._last_t = now
+        if 0 < dt <= 120:
+            dq = i_a * (0.98 if i_a > 0 else 1.0) * dt / 3600.0
+            self.q_ah += dq
+            if self._since_empty is not None:
+                self._since_empty += dq
+
+        # Anchors.
+        full = on_ac and not charging and ocv_v >= self.full_v - 0.15
+        empty = shutdown_req == 3 or ocv_v <= self.empty_v
+        if empty:
+            self.q_ah = 0.0
+            self._since_empty = 0.0
+            self._ema = 0.0                     # anchors snap the reading
+        elif full:
+            if self._since_empty is not None and self._since_empty > 0.5 * self.capacity_ah:
+                self.capacity_ah = 0.7 * self.capacity_ah + 0.3 * self._since_empty
+            self.q_ah = self.capacity_ah
+            self._since_empty = None
+            self._ema = 100.0
+        else:
+            # Lightly loaded and far from the count: let the voltage pull it back slowly.
+            soc_cc = self.q_ah / self.capacity_ah * 100.0
+            if abs(i_a) < 0.3 and abs(soc_cc - soc_ocv) > 10:
+                self.q_ah += (soc_ocv - soc_cc) / 100.0 * self.capacity_ah * 0.02
+            # Near empty the voltage is steep and reliable: never claim more than it allows.
+            if ocv_v < self.empty_v + 0.35:
+                self.q_ah = min(self.q_ah, (soc_ocv + 5) / 100.0 * self.capacity_ah)
+        self.q_ah = min(max(self.q_ah, 0.0), self.capacity_ah)
+
+        pct = self.q_ah / self.capacity_ah * 100.0
+        if self._ema is None:
+            self._ema = pct
+        else:
+            self._ema += (2.0 / (self.smoothing + 1)) * (pct - self._ema)
+        self._save_state(force=empty or full)
+        return int(round(min(100.0, max(0.0, self._ema)))), int(round(ocv_v * 1000))
+
+
 class PiPower5Backend(UPSBackend):
     """I2C-based SunFounder PiPower 5 communication."""
 
@@ -505,6 +672,7 @@ class PiPower5Backend(UPSBackend):
         self._bus = None
         self._lock = threading.Lock()
         self._battery_capacity_wh = battery_capacity_wh
+        self._soc = None                      # set by create_backend
         self._power_history = collections.deque(maxlen=30)
 
     def open(self):
@@ -575,6 +743,10 @@ class PiPower5Backend(UPSBackend):
             shutdown_req = self._read_byte(self._OFF_SHUTDOWN_REQUEST)
 
             on_ac = (power_src == 0) and bool(plugged)
+            ups_pct = bat_pct
+            ocv_mv = None
+            if self._soc is not None and bat_v > 0:
+                bat_pct, ocv_mv = self._soc.update(bat_v, bat_a, on_ac, bool(charging), shutdown_req)
             output_w = (output_v * output_a) / 1_000_000.0
             input_w = (input_v * input_a) / 1_000_000.0
             bat_w = (bat_v * abs(bat_a)) / 1_000_000.0
@@ -588,9 +760,10 @@ class PiPower5Backend(UPSBackend):
             )
             runtime_min = None
             if avg_power > 0 and bat_pct > 0:
-                remaining_wh = (
-                    (bat_pct / 100.0) * self._battery_capacity_wh
-                )
+                cap_wh = self._battery_capacity_wh
+                if self._soc is not None:
+                    cap_wh = self._soc.capacity_ah * 7.4       # learned from full cycles
+                remaining_wh = (bat_pct / 100.0) * cap_wh
                 runtime_min = int((remaining_wh / avg_power) * 60)
 
             return {
@@ -612,6 +785,8 @@ class PiPower5Backend(UPSBackend):
                 "is_charging": bool(charging),
                 "estimated_runtime_min": runtime_min,
                 "shutdown_request": shutdown_req,
+                "ups_percent": ups_pct,          # PiPower 5's own (voltage-linear) figure
+                "ocv_mv": ocv_mv,                # load-corrected pack voltage behind bat_percent
                 "timestamp": int(time.time()),
             }
         except Exception as e:
@@ -660,9 +835,20 @@ def create_backend(cfg):
     ups_type = detect_ups_type()
     if ups_type == "pipower5":
         pp = cfg.get("pipower5", {})
-        return PiPower5Backend(
+        be = PiPower5Backend(
             battery_capacity_wh=float(pp.get("battery_capacity_wh", 59.2))
         )
+        if pp.get("soc_from_voltage", True):
+            cap_wh = float(pp.get("battery_capacity_wh", 59.2))
+            be._soc = SocEstimator(
+                r_ohm=pp.get("internal_resistance_ohm", 0.23),
+                empty_v=pp.get("empty_volts", 6.80),
+                full_v=pp.get("full_volts", 8.40),
+                smoothing=pp.get("soc_smoothing_samples", 20),
+                capacity_ah=cap_wh / 7.4,
+                state_path=os.path.expanduser("~/.local/state/battery-monitor/soc.json"),
+            )
+        return be
     elif ups_type == "v3p":
         sc = cfg.get("serial", {})
         return V3PBackend(
@@ -814,7 +1000,19 @@ class PowerSaver:
 TRACE_COLUMNS = [
     "time", "event", "ac", "pct", "bat_mv", "bat_ma", "out_mv", "out_ma",
     "in_mv", "in_ma", "charging", "shutdown_req", "pmic_5v", "throttled",
+    "ups_pct", "ocv_mv", "temp_c",
 ]
+TRACE_HEADER = ",".join(TRACE_COLUMNS)
+
+REQUEST_NAMES = {0: "NONE", 1: "LOW_BATTERY", 2: "BUTTON", 3: "LOW_VOLTAGE"}
+
+
+def _soc_temp_c():
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp") as f:
+            return f"{int(f.read().strip()) / 1000:.1f}"
+    except Exception:
+        return ""
 
 
 class PowerTrace:
@@ -854,10 +1052,15 @@ class PowerTrace:
             return True
         try:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            # A file written by an older version (different header) is rotated out.
+            if os.path.exists(self.path) and os.path.getsize(self.path) > 0:
+                with open(self.path) as f:
+                    if f.readline().strip() != TRACE_HEADER:
+                        self._rotate_now()
             new = not os.path.exists(self.path) or os.path.getsize(self.path) == 0
             self._fh = open(self.path, "a", buffering=1)
             if new:
-                self._fh.write(",".join(TRACE_COLUMNS) + "\n")
+                self._fh.write(TRACE_HEADER + "\n")
                 self._fh.flush()
             return True
         except Exception as e:
@@ -871,6 +1074,9 @@ class PowerTrace:
                 return
         except OSError:
             return
+        self._rotate_now()
+
+    def _rotate_now(self):
         self._close()
         try:
             for i in range(self.keep, 0, -1):
@@ -933,6 +1139,9 @@ class PowerTrace:
             self._fmt(data.get("is_charging")),
             self._fmt(data.get("shutdown_request")),
             volts, thr,
+            self._fmt(data.get("ups_percent")),
+            self._fmt(data.get("ocv_mv")),
+            _soc_temp_c(),
         ]
         try:
             self._fh.write(",".join(row) + "\n")
@@ -1018,12 +1227,13 @@ class ShutdownGuard:
         if req and not on_ac:
             if self._req_start is None:
                 self._req_start = now
-                self._event(f"PiPower5 shutdown request {req} at {pct}% "
+                self._event(f"PiPower5 shutdown request {req} "
+                            f"({REQUEST_NAMES.get(req, 'UNKNOWN')}) at {pct}% "
                             f"({data.get('battery_voltage_mv', '?')} mV); "
                             f"confirming for {self.req_confirm_s}s")
             elif now - self._req_start >= self.req_confirm_s:
-                self._shutdown(f"PiPower5 request {req} persisted "
-                               f"{self.req_confirm_s}s at {pct}%")
+                self._shutdown(f"PiPower5 request {req} ({REQUEST_NAMES.get(req, 'UNKNOWN')}) "
+                               f"persisted {self.req_confirm_s}s at {pct}%")
                 return
         else:
             if self._req_start is not None:
@@ -1277,6 +1487,27 @@ class BatterySettingsWindow(Gtk.Window):
                                f"{d.get('battery_current_ma', 0)} mA"
                                f"{rt_str}"
                                if bat_v else "—")
+            row += 1
+            ocv = d.get("ocv_mv")
+            self._add_info_row(st_grid, row, "Charge:",
+                               f"{d.get('bat_percent', '?')}% "
+                               f"(OCV {ocv / 1000.0:.2f} V; UPS reports "
+                               f"{d.get('ups_percent', '?')}%)"
+                               if ocv else f"{d.get('bat_percent', '?')}%")
+            row += 1
+            self._poweroff_label = Gtk.Label(xalign=0)
+            self._refresh_poweroff_label()
+            lbl = Gtk.Label(xalign=0)
+            lbl.set_markup("<b>Power-off on halt:</b>")
+            st_grid.attach(lbl, 0, row, 1, 1)
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            box.pack_start(self._poweroff_label, False, False, 0)
+            btn = Gtk.Button(label="Enable")
+            btn.set_tooltip_text("Sets POWER_OFF_ON_HALT=1 in the Pi 5 bootloader so the "
+                                 "PiPower 5 can cut power after shutdown (takes effect at next boot)")
+            btn.connect("clicked", self._on_enable_poweroff)
+            box.pack_start(btn, False, False, 0)
+            st_grid.attach(box, 1, row, 1, 1)
         else:
             self._add_info_row(st_grid, row, "Model:",
                                d.get("ups_version", "—"))
@@ -1549,6 +1780,28 @@ class BatterySettingsWindow(Gtk.Window):
         btn_box.pack_start(apply_btn, False, False, 0)
 
         outer.pack_start(btn_box, False, False, 0)
+
+    def _refresh_poweroff_label(self):
+        state = power_off_on_halt_state()
+        text = {True: "enabled", False: "disabled — PiPower 5 cannot cut power after shutdown",
+                None: "unknown (not a Pi 5, or rpi-eeprom-config missing)"}[state]
+        self._poweroff_label.set_text(text)
+
+    def _on_enable_poweroff(self, _btn):
+        try:
+            r = subprocess.run(["sudo", POWEROFF_HELPER, "enable"],
+                               capture_output=True, text=True, timeout=120)
+            msg = (r.stdout + r.stderr).strip().splitlines()[-1] if (r.stdout + r.stderr).strip() else f"exit {r.returncode}"
+        except Exception as e:
+            msg = str(e)
+        self._refresh_poweroff_label()
+        dlg = Gtk.MessageDialog(transient_for=self, modal=True,
+                                message_type=Gtk.MessageType.INFO,
+                                buttons=Gtk.ButtonsType.OK,
+                                text="Power-off on halt")
+        dlg.format_secondary_text(msg + "\n\nThe bootloader change takes effect at the next reboot.")
+        dlg.run()
+        dlg.destroy()
 
     def _add_info_row(self, grid, row, label, value):
         lbl = Gtk.Label(label=label, xalign=0)

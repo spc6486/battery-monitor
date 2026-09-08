@@ -312,6 +312,8 @@ rm -f "$HOME/.config/autostart/ups-tray-ayatana.desktop" 2>/dev/null || true
 info "Installing to $INSTALL_DIR..."
 sudo mkdir -p "$INSTALL_DIR"
 sudo cp "$SRC/battery-monitor.py" "$INSTALL_DIR/"
+sudo cp "$SRC/power-off-on-halt.sh" "$INSTALL_DIR/"
+sudo chmod 755 "$INSTALL_DIR/power-off-on-halt.sh"
 sudo cp "$SRC/install.sh" "$INSTALL_DIR/"
 sudo cp "$SRC/VERSION" "$INSTALL_DIR/" 2>/dev/null || \
     echo "1.0.0" | sudo tee "$INSTALL_DIR/VERSION" > /dev/null
@@ -466,7 +468,7 @@ fi
 # ── 12. Passwordless shutdown ────────────────────────────
 
 info "Configuring passwordless shutdown..."
-echo "$USER_REAL ALL=(ALL) NOPASSWD: /sbin/shutdown" | \
+printf '%s ALL=(ALL) NOPASSWD: /sbin/shutdown\n%s ALL=(ALL) NOPASSWD: %s/power-off-on-halt.sh\n' "$USER_REAL" "$USER_REAL" "$INSTALL_DIR" | \
     sudo tee "$SUDOERS_FILE" > /dev/null
 sudo chown root:root "$SUDOERS_FILE"
 sudo chmod 0440 "$SUDOERS_FILE"
@@ -476,7 +478,31 @@ ok "Sudoers rule: $SUDOERS_FILE"
 # Remove old-style sudoers if present
 sudo rm -f /etc/sudoers.d/pi-shutdown 2>/dev/null || true
 
-# ── 13. Update icon cache ───────────────────────────────
+# ── 13. Full power-off on shutdown (Raspberry Pi 5) ───────
+#
+# The PiPower 5 (SDSIG jumper on PI3V3) cuts its output when the Pi's 3.3 V
+# rail drops after shutdown.  A Pi 5 only drops it with POWER_OFF_ON_HALT=1
+# in its bootloader; otherwise the UPS, and the display, stay on.
+
+if grep -q "Raspberry Pi 5" /proc/device-tree/model 2>/dev/null && command -v rpi-eeprom-config &>/dev/null; then
+    cur=$(sudo "$INSTALL_DIR/power-off-on-halt.sh" status)
+    if [[ "$cur" == "1" ]]; then
+        ok "Pi 5 POWER_OFF_ON_HALT already enabled"
+    else
+        reply="y"
+        if [[ -t 0 ]]; then
+            read -r -p "  Enable full power-off on shutdown (needed for PiPower 5 auto power-off)? [Y/n] " reply
+            reply="${reply:-y}"
+        fi
+        if [[ "$reply" =~ ^[Yy] ]]; then
+            sudo "$INSTALL_DIR/power-off-on-halt.sh" enable && ok "POWER_OFF_ON_HALT=1 staged (applies at next reboot)"
+        else
+            info "Left POWER_OFF_ON_HALT unchanged (enable later from Settings)"
+        fi
+    fi
+fi
+
+# ── 14. Update icon cache ───────────────────────────────
 
 if command -v gtk-update-icon-cache &>/dev/null; then
     sudo gtk-update-icon-cache -f /usr/share/icons/hicolor/ 2>/dev/null || true

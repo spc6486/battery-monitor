@@ -149,7 +149,12 @@ power_saver:
   reduce_refresh_rate: false # HDMI 60→30 Hz
 
 pipower5:
-  battery_capacity_wh: 59.2  # For runtime estimation
+  battery_capacity_wh: 59.2  # Initial capacity; refined from full cycles
+  soc_from_voltage: true     # Coulomb-counted charge with voltage anchors
+  internal_resistance_ohm: 0.23  # Pack resistance for load correction
+  empty_volts: 6.80          # Load-corrected pack voltage at 0 %
+  full_volts: 8.40           # ... at 100 %
+  soc_smoothing_samples: 20
 
 shutdown:                    # (PiPower 5) its own shutdown request must
   request_confirm_seconds: 10  # persist this long, on battery, to be honoured
@@ -194,7 +199,7 @@ flushed and fsync'd, so after a sudden power loss the last seconds are on
 disk. Columns:
 
 ```
-time,event,ac,pct,bat_mv,bat_ma,out_mv,out_ma,in_mv,in_ma,charging,shutdown_req,pmic_5v,throttled
+time,event,ac,pct,bat_mv,bat_ma,out_mv,out_ma,in_mv,in_ma,charging,shutdown_req,pmic_5v,throttled,ups_pct,ocv_mv,temp_c
 ```
 
 Shutdown-guard decisions appear as `event` lines. To read the end of the
@@ -207,6 +212,27 @@ tail -n 40 ~/.local/state/battery-monitor/trace.csv
 A hard power loss shows `bat_mv` or `pmic_5v` collapsing with no event
 line; an orderly shutdown shows a `Shutdown:` event. At one line per
 second the file grows about 6 MB/day; rotation keeps disk use bounded.
+
+### State of charge (PiPower 5)
+
+The PiPower 5 reports a percentage that is a straight line from 6.0 V to
+8.4 V, uncompensated for load; it overstates charge below about 7.2 V and
+jumps by 20 points between discharging and charging. battery-monitor
+instead integrates the battery current the UPS reports (coulomb counting),
+anchored at 0 % when the UPS issues its LOW_VOLTAGE shutdown request (or the
+load-corrected voltage reaches `empty_volts`) and at 100 % when charging
+completes, and learns the pack's real capacity from each full cycle
+(`~/.local/state/battery-monitor/soc.json`). The published `bat_percent`
+and runtime estimate use it; the raw UPS figure is kept as `ups_percent`.
+After a fresh install the first cycle or two calibrate the capacity.
+
+### Full power-off on shutdown (Raspberry Pi 5)
+
+The PiPower 5 (SDSIG jumper on PI3V3) cuts its output when the Pi's 3.3 V
+rail drops after shutdown. A Pi 5 only drops it with `POWER_OFF_ON_HALT=1`
+in its bootloader; otherwise the UPS and the display stay on after the Pi
+halts. `install.sh` offers to set it, and Settings › UPS shows the state
+with an Enable button (it takes effect at the next reboot).
 
 ### Battery capacity calibration (PiPower 5)
 
@@ -238,6 +264,8 @@ Re-calibrate periodically for accurate estimates.
 | `/etc/battery-monitor/battery.conf` | Configuration |
 | `$XDG_RUNTIME_DIR/battery-monitor-status.json` | Live UPS status (for external tools) |
 | `~/.local/state/battery-monitor/trace.csv` | Power trace (flight recorder), rotated |
+| `~/.local/state/battery-monitor/soc.json` | Coulomb-counter state and learned capacity |
+| `/opt/battery-monitor/power-off-on-halt.sh` | Pi 5 bootloader POWER_OFF_ON_HALT helper (via sudo) |
 
 ## Advanced: Hardware Power Tuning
 

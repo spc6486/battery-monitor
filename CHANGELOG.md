@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.2.0
+
+- **Honest state of charge (PiPower 5):** the UPS's own percentage is a
+  straight line from 6.0 V to 8.4 V, uncompensated for load — it read 24 %
+  at the moment the UPS issued its LOW_VOLTAGE shutdown request and 45 %
+  thirty seconds later on the charger. `bat_percent` is now computed by
+  coulomb counting the reported battery current, anchored at 0 % (the
+  LOW_VOLTAGE request, or a load-corrected 6.80 V) and 100 % (charge
+  complete at 8.40 V), with the pack's real capacity learned from full
+  cycles and kept in `~/.local/state/battery-monitor/soc.json`. The raw UPS
+  figure is still published as `ups_percent`; the load-corrected voltage as
+  `ocv_mv`. Runtime uses the learned capacity. Config: `pipower5.soc_*`,
+  `internal_resistance_ohm`, `empty_volts`, `full_volts`.
+- **Full power-off on shutdown (Pi 5):** the PiPower 5 cuts its output when
+  the Pi's 3.3 V rail drops, which a Pi 5 only does with
+  `POWER_OFF_ON_HALT=1` in its bootloader. `install.sh` now offers to set
+  it, and the Settings window shows the state with an Enable button
+  (`power-off-on-halt.sh`, allowed through sudoers).
+- Trace: `ups_pct`, `ocv_mv` and `temp_c` (SoC temperature) columns; files
+  with an older header are rotated out. Shutdown-request codes are named
+  in log and trace events (LOW_BATTERY, BUTTON, LOW_VOLTAGE).
+
 ## 2.1.1
 
 - Fix: script reported version 2.0.0 (constant not bumped in 2.1.0).
