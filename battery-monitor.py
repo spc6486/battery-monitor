@@ -62,7 +62,7 @@ except ImportError:
 # ═══════════════════════════════════════════════════════════════
 
 APP_ID = "battery-monitor"
-VERSION = "2.3.0"
+VERSION = "2.3.1"
 CONFIG_PATH = "/etc/battery-monitor/battery.conf"
 POWEROFF_HELPER = "/opt/battery-monitor/power-off-on-halt.sh"
 
@@ -1860,7 +1860,15 @@ class BatterySettingsWindow(Gtk.Dialog):
 
     def __init__(self, application, cfg, on_save):
         super().__init__(title="Battery Monitor Settings", application=application)
-        self.set_default_size(570, 490)
+        width, height = 570, 680
+        display = self.get_display()
+        if display.get_n_monitors():
+            monitor = display.get_primary_monitor() or display.get_monitor(0)
+            workarea = monitor.get_workarea()
+            # Leave space for the compositor's panel and window decorations.
+            width = min(width, workarea.width)
+            height = min(height, max(1, workarea.height - 48))
+        self.set_default_size(width, height)
         self.cfg = _deep_copy(cfg)
         self.on_save = on_save
         self._build_ui()

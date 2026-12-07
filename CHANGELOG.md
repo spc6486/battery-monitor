@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.1
+
+- Open Battery Monitor Settings taller on displays with room for the Protection
+  controls. Limit the initial height to the monitor work area and keep scrolling
+  available for smaller displays and longer diagnostics.
+
 ## 2.3.0
 
 - Native GTK Preferences window shared by the desktop menu and tray, with live status,
