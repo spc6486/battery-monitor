@@ -21,7 +21,10 @@ SUDOERS_FILE="/etc/sudoers.d/battery-monitor"
 CONFIG_DIR="/etc/battery-monitor"
 CONFIG_FILE="$CONFIG_DIR/battery.conf"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-USER_REAL="${SUDO_USER:-$USER}"
+USER_REAL="${SUDO_USER:-$(id -un)}"
+SERVICE_FILE="/etc/systemd/system/battery-monitor@.service"
+SERVICE_UNIT="battery-monitor@${USER_REAL}.service"
+BACKEND_FILE="$CONFIG_DIR/backend.env"
 
 # ── Colours ──────────────────────────────────────────────
 
@@ -40,9 +43,14 @@ if [ "${1:-}" = "--uninstall" ] || [ "${1:-}" = "remove" ]; then
     echo "Removing Battery Monitor..."
     echo ""
 
-    # Stop any running instances
-    pkill -f "battery-monitor.py" 2>/dev/null || true
-    sleep 1
+    # Stop the boot service before removing the program.
+    while read -r unit _; do
+        [ -z "$unit" ] || sudo systemctl disable --now "$unit"
+    done < <(systemctl list-unit-files 'battery-monitor@*.service' --no-legend --no-pager |
+        awk '$1 != "battery-monitor@.service" && $2 == "enabled"')
+    sudo rm -f "$SERVICE_FILE" "$BACKEND_FILE"
+    sudo systemctl daemon-reload
+    pkill -u "$USER_REAL" -f '^(/usr/bin/)?python3 /opt/battery-monitor/battery-monitor[.]py( |$)' 2>/dev/null || true
 
     # Remove systemd leftovers from old ChatGPT install
     if systemctl is-active --quiet ups-daemon.service 2>/dev/null; then
@@ -124,6 +132,22 @@ if [ "$EUID" -ne 0 ] && ! sudo -n true 2>/dev/null; then
     echo ""
 fi
 
+if [ "$USER_REAL" = root ] || ! id "$USER_REAL" >/dev/null 2>&1; then
+    err "Run the installer from the account that will use Battery Monitor."
+    exit 1
+fi
+if ! [[ "$USER_REAL" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]; then
+    err "The monitoring service requires a standard Linux account name."
+    exit 1
+fi
+while read -r unit _; do
+    if [ -n "$unit" ] && [ "$unit" != "$SERVICE_UNIT" ]; then
+        err "Battery Monitor is already configured for another account ($unit)."
+        exit 1
+    fi
+done < <(systemctl list-unit-files 'battery-monitor@*.service' --no-legend --no-pager |
+    awk '$1 != "battery-monitor@.service" && $2 == "enabled"')
+
 # ── 1. Install system dependencies ──────────────────────
 
 info "Installing system packages..."
@@ -140,10 +164,6 @@ sudo apt-get install -y -qq \
     libnotify-bin \
     > /dev/null 2>&1
 
-# Fallback: install smbus2 via pip if apt package unavailable
-if ! python3 -c "import smbus2" 2>/dev/null; then
-    pip3 install smbus2 --break-system-packages -q 2>/dev/null || true
-fi
 ok "System packages installed"
 
 # ── 2. Detect Pi model and configure UART ────────────────
@@ -168,6 +188,13 @@ info "Detected: $PI_MODEL"
 #         to free PL011 for the UPS (mini-UART moves to Bluetooth)
 # Other: warn and proceed with minimal changes
 
+# A detected PiPower 5 needs no UART or serial-console changes.
+PIPOWER5_DETECTED=0
+if [[ "$(sudo i2cget -y 1 0x5c 0x8c b 2>/dev/null || true)" == "0x04" ]] ||
+   { [ -r "$BACKEND_FILE" ] && grep -Fxq 'BATTERY_MONITOR_BACKEND=pipower5' "$BACKEND_FILE"; }; then
+    PIPOWER5_DETECTED=1
+    info "PiPower 5 selected; skipping UART setup"
+else
 case "$PI_MODEL" in
     *"Pi 5"*)
         if [ -f "$BOOT_CFG" ]; then
@@ -287,11 +314,15 @@ fi
 if command -v raspi-config &>/dev/null; then
     sudo raspi-config nonint do_serial 2 2>/dev/null || true
 fi
+fi
 
 # ── 4. Stop old installations ───────────────────────────
 
-pkill -f "battery-monitor.py" 2>/dev/null || true
-pkill -f "ups_tray" 2>/dev/null || true
+if systemctl is-active --quiet "$SERVICE_UNIT"; then
+    sudo systemctl stop "$SERVICE_UNIT"
+fi
+pkill -u "$USER_REAL" -f '^(/usr/bin/)?python3 /opt/battery-monitor/battery-monitor[.]py( |$)' 2>/dev/null || true
+pkill -u "$USER_REAL" -f "ups_tray" 2>/dev/null || true
 
 # Stop old ChatGPT systemd service if present
 if systemctl is-active --quiet ups-daemon.service 2>/dev/null; then
@@ -311,7 +342,9 @@ rm -f "$HOME/.config/autostart/ups-tray-ayatana.desktop" 2>/dev/null || true
 
 info "Installing to $INSTALL_DIR..."
 sudo mkdir -p "$INSTALL_DIR"
-sudo cp "$SRC/battery-monitor.py" "$INSTALL_DIR/"
+sudo install -m 0755 "$SRC/battery-monitor.py" "$INSTALL_DIR/battery-monitor.py"
+sudo install -m 0644 "$SRC/battery_core.py" "$INSTALL_DIR/battery_core.py"
+sudo install -m 0644 "$SRC/battery-monitor@.service" "$SERVICE_FILE"
 sudo cp "$SRC/power-off-on-halt.sh" "$INSTALL_DIR/"
 sudo chmod 755 "$INSTALL_DIR/power-off-on-halt.sh"
 sudo cp "$SRC/install.sh" "$INSTALL_DIR/"
@@ -329,7 +362,7 @@ info "Creating launcher..."
 sudo tee "$LAUNCHER" > /dev/null <<'LAUNCHER_SH'
 #!/usr/bin/env bash
 # Battery Monitor launcher
-exec python3 /opt/battery-monitor/battery-monitor.py "$@"
+exec /usr/bin/python3 /opt/battery-monitor/battery-monitor.py "$@"
 LAUNCHER_SH
 sudo chmod 755 "$LAUNCHER"
 ok "Launcher: $LAUNCHER"
@@ -341,16 +374,13 @@ sudo tee "$DESKTOP_FILE" > /dev/null <<'DESKTOP'
 [Desktop Entry]
 Type=Application
 Name=Battery Monitor
-Comment=UPS battery status indicator
-Exec=battery-monitor
+Comment=View UPS readings and configure battery protection
+Exec=battery-monitor --preferences
+TryExec=battery-monitor
 Icon=battery-good
 Categories=Settings;HardwareSettings;
 Terminal=false
 StartupNotify=false
-
-[Desktop Action Uninstall]
-Name=Uninstall Battery Monitor
-Exec=bash -c 'pkexec /opt/battery-monitor/install.sh --uninstall'
 DESKTOP
 ok "Menu entry: Preferences → Battery Monitor"
 
@@ -362,9 +392,9 @@ sudo tee "$AUTOSTART_SYS" > /dev/null <<'AUTOSTART'
 Type=Application
 Name=Battery Monitor
 Comment=UPS battery status tray indicator
-Exec=bash -c 'sleep 3 && exec battery-monitor'
+Exec=battery-monitor --tray
+TryExec=battery-monitor
 Icon=battery-good
-X-GNOME-Autostart-enabled=true
 NoDisplay=true
 AUTOSTART
 ok "Autostart on login (3s delay for panel)"
@@ -422,6 +452,10 @@ else
     sudo chown "$USER_REAL:$USER_REAL" "$CONFIG_DIR" "$CONFIG_FILE"
 fi
 
+if [ "$PIPOWER5_DETECTED" = 1 ]; then
+    printf '%s\n' 'BATTERY_MONITOR_BACKEND=pipower5' | sudo tee "$BACKEND_FILE" >/dev/null
+fi
+
 # ── 10. Suppress pipower5 tray/service ───────────────────
 
 # battery-monitor supersedes pipower5's monitoring. Disable its service
@@ -450,8 +484,8 @@ for userdir in /home/*/; do
         ok "pipower5 user autostart disabled for $(basename "$userdir")"
     fi
 done
-# Stop any running pipower5 processes
-pkill -f "pipower5" 2>/dev/null || true
+# Stop the vendor desktop monitor if it is still running.
+pkill -u "$USER_REAL" -x pipower5 2>/dev/null || true
 
 # ── 11. Suppress panel battery widget ────────────────────
 
@@ -465,18 +499,24 @@ if [ -f "$PANEL_CFG" ] && grep -q ' batt' "$PANEL_CFG"; then
     ok "Panel battery widget removed (battery-monitor tray replaces it)"
 fi
 
-# ── 12. Passwordless shutdown ────────────────────────────
+# ── 12. Limited privileged actions and the boot service ──
 
-info "Configuring passwordless shutdown..."
-printf '%s ALL=(ALL) NOPASSWD: /sbin/shutdown\n%s ALL=(ALL) NOPASSWD: %s/power-off-on-halt.sh\n' "$USER_REAL" "$USER_REAL" "$INSTALL_DIR" | \
-    sudo tee "$SUDOERS_FILE" > /dev/null
-sudo chown root:root "$SUDOERS_FILE"
-sudo chmod 0440 "$SUDOERS_FILE"
-sudo visudo -c -q
-ok "Sudoers rule: $SUDOERS_FILE"
-
-# Remove old-style sudoers if present
-sudo rm -f /etc/sudoers.d/pi-shutdown 2>/dev/null || true
+info "Configuring Battery Monitor service permissions..."
+for group in i2c dialout; do
+    if getent group "$group" >/dev/null && ! id -nG "$USER_REAL" | tr ' ' '\n' | grep -Fxq "$group"; then
+        sudo usermod -a -G "$group" "$USER_REAL"
+    fi
+done
+RULE_TMP="$(mktemp)"
+trap 'rm -f "$RULE_TMP"' EXIT
+printf '%s ALL=(root) NOPASSWD: /sbin/shutdown -h now, /sbin/shutdown -r now\n' "$USER_REAL" > "$RULE_TMP"
+printf '%s ALL=(root) NOPASSWD: %s/power-off-on-halt.sh status, %s/power-off-on-halt.sh enable\n' \
+    "$USER_REAL" "$INSTALL_DIR" "$INSTALL_DIR" >> "$RULE_TMP"
+sudo visudo -c -q -f "$RULE_TMP"
+sudo install -o root -g root -m 0440 "$RULE_TMP" "$SUDOERS_FILE"
+sudo systemctl daemon-reload
+sudo systemctl enable --now "$SERVICE_UNIT"
+ok "Boot service: $SERVICE_UNIT"
 
 # ── 13. Full power-off on shutdown (Raspberry Pi 5) ───────
 #
@@ -489,10 +529,10 @@ if grep -q "Raspberry Pi 5" /proc/device-tree/model 2>/dev/null && command -v rp
     if [[ "$cur" == "1" ]]; then
         ok "Pi 5 POWER_OFF_ON_HALT already enabled"
     else
-        reply="y"
+        reply="n"
         if [[ -t 0 ]]; then
-            read -r -p "  Enable full power-off on shutdown (needed for PiPower 5 auto power-off)? [Y/n] " reply
-            reply="${reply:-y}"
+            read -r -p "  Enable Pi bootloader power-off on halt? [y/N] " reply
+            reply="${reply:-n}"
         fi
         if [[ "$reply" =~ ^[Yy] ]]; then
             sudo "$INSTALL_DIR/power-off-on-halt.sh" enable && ok "POWER_OFF_ON_HALT=1 staged (applies at next reboot)"
@@ -516,6 +556,7 @@ echo "║     Installation complete!             ║"
 echo "╚════════════════════════════════════════╝"
 echo ""
 echo "  Launcher:   battery-monitor"
+echo "  Status:     battery-monitor --status"
 echo "  CLI mode:   battery-monitor --cli"
 echo "  Config:     $CONFIG_FILE"
 echo "  Uninstall:  sudo $INSTALL_DIR/install.sh --uninstall"
@@ -537,6 +578,6 @@ if [ "${NEED_REBOOT:-0}" = "1" ]; then
         fi
     fi
 else
-    info "Start the tray now with: battery-monitor"
+    info "Open preferences from the desktop with: battery-monitor --preferences"
 fi
 echo ""

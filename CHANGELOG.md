@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.3.0
+
+- Native GTK Preferences window shared by the desktop menu and tray, with live status,
+  staged changes, and dedicated Battery, Protection, Power Saver, and Diagnostics tabs.
+- Boot-started monitoring service owns the UPS, state, and shutdown guard. The tray and
+  CLI consume shared snapshots. The session status JSON remains available to integrations.
+- Missing readings stay unknown. Shutdown confirmations use fresh, continuous evidence;
+  command failure is reported and retried once while the reason remains valid.
+- Runtime uses recent battery-side draw and an advisory operating reserve. Configured
+  and learned capacity are distinct, with provenance and accepted-measurement history.
+- Persistent observed Ah/Wh, trace export, reset after pack replacement, and recorded
+  full-to-normal-low discharge observations for field validation.
+
 ## 2.2.2
 
 - **Fix:** the coulomb counter discarded its saved state on every restart.

@@ -1,16 +1,16 @@
 # Battery Monitor
 
-System tray indicator for UPS battery monitoring on Raspberry Pi.
-Supports SunFounder PiPower 5 (I2C) and MakerFocus V3/V3P (UART) with
-automatic hardware detection.
+Battery monitoring, orderly shutdown, and GTK preferences for Raspberry Pi.
+The boot service owns sampling and protection. The tray, preferences window,
+and command line read its status.
 
 ## Features
 
-- **Dual UPS support** — auto-detects PiPower 5 or V3/V3P at startup
+- **PiPower 5 support** with single-register I2C telemetry
 - **Tray icon** with standard battery icons (charging/discharging/full/low)
 - **Auto-shutdown** with configurable threshold and hysteresis
 - **Low battery notification** at configurable warning level
-- **Settings dialog** for thresholds, UPS info, and voltage display
+- **Native GTK preferences** with live readings, staged edits, and desktop menu access
 - **CLI mode** for headless/SSH monitoring
 - **Power saver** — independently toggle CPU governor, frequency cap, Bluetooth, Wi-Fi, and refresh rate on battery
 - **Dynamic CPU capping** — set separate max CPU frequencies for AC and battery
@@ -18,7 +18,8 @@ automatic hardware detection.
 - **Live CPU monitoring** — real-time frequency display in the settings window
 - **Predictive runtime** — estimated remaining runtime (PiPower 5 only)
 - **Optional MQTT** publishing (disabled by default)
-- **Single process** — no MQTT broker required for basic operation
+- **One boot service** for sampling and protection, with an optional desktop session indicator
+- **Capacity history** and observed charge/discharge Ah and Wh (PiPower 5)
 
 ## Compatibility
 
@@ -27,22 +28,22 @@ automatic hardware detection.
 | UPS | Connection | Data Available |
 |-----|-----------|----------------|
 | SunFounder PiPower 5 | I2C (GPIO2/3, addr 0x5C) | Voltage, current, power (in/out/bat), SOC%, runtime est. |
-| MakerFocus V3/V3P | UART (GPIO14/15, 9600 8N1) | SOC%, AC status, output voltage |
+| Serial UPS | UART (9600 8N1) | SOC%, AC status, output voltage |
 
-The app auto-detects which hardware is present — no manual configuration needed.
+The installer selects PiPower 5 when it reads the PiPower 5 board ID. Subsequent reconnects use the same backend.
 
 ### Raspberry Pi
 
 | Model | Status | Notes |
 |-------|--------|-------|
-| Pi 5 | Tested | UART auto-configured for V3P |
-| Pi 4 / Pi 400 | Supported | PL011 on GPIO14/15 for V3P |
-| Pi 3 / Zero 2 W | Supported | Disables Bluetooth overlay for V3P UART |
+| Pi 5 | Tested | UART setup skipped when PiPower 5 is detected |
+| Pi 4 / Pi 400 | Supported | PL011 available on GPIO14/15 |
+| Pi 3 / Zero 2 W | Supported | Serial installations may use a Bluetooth overlay change |
 | Pi Zero / Pi 2 / older | Untested | May need manual UART configuration |
 
 ### Operating System
 
-Requires Raspberry Pi OS Bookworm (or later) with a GUI desktop.
+Requires Raspberry Pi OS Bookworm or later. The desktop tray and preferences window require GTK. The monitoring service runs without a desktop login.
 
 ## Install
 
@@ -52,71 +53,36 @@ cd battery-monitor
 ./install.sh
 ```
 
-The installer will:
-1. Install system packages (python3-gi, python3-serial, smbus2, etc.)
-2. Configure UART for your Pi model (auto-detected, for V3P support)
-3. Optionally enable extended CPU frequency range (arm_freq_min=600)
-4. Install to `/opt/battery-monitor/`
-5. Create CLI launcher (`battery-monitor`)
-6. Set up autostart on login
-7. Configure passwordless shutdown
-8. Prompt to reboot if config.txt changes were made
+Run the installer from the account that uses the desktop and owns the existing Battery Monitor state.
+The installer preserves the existing YAML configuration, installs the desktop entries, and enables
+`battery-monitor@<user>.service`. It grants the service account access to the UPS and permits
+only the documented halt, reboot, and bootloader helper actions through its sudoers rule.
 
 ## Usage
 
-### Tray indicator (default)
+Open **Preferences → Battery Monitor** or choose **Battery Settings…** from the tray. Both routes
+open the same native settings window. The tray starts on login and shows battery percentage,
+power state, and estimated time to shutdown when fresh readings support it.
 
-```bash
-battery-monitor
-```
+| Tab | Contents |
+| --- | --- |
+| Battery | Live charge and runtime, expected capacity, learned-capacity control, active capacity source, accepted measurements and date |
+| Protection | Warning and shutdown controls, guard status, Pi bootloader setting, and physical HAT cutoff verification status |
+| Power Saver | CPU, radio, and display refresh controls |
+| Diagnostics | Raw readings, pack alerts, charge/discharge totals, recent events, trace export, and a confirmed reset after pack replacement |
 
-Starts automatically on login. The tray icon shows:
-- Battery level with standard system icons
-- Charging bolt overlay when on AC power
-- Menu with status and Settings access
-
-### CLI mode
-
-```bash
-battery-monitor --cli
-```
-
-Prints live UPS data to terminal — useful over SSH.
-
-### Settings
-
-Click the tray icon → **Battery Settings…** to open the settings window.
-
-**Settings tab:**
-- UPS type, model, and output voltage
-- Input/output voltage, current, and power (PiPower 5)
-- Estimated runtime (PiPower 5)
-- Shutdown threshold and confirm delay
-- Low battery warning level
-
-**Power Saver tab:**
-- CPU governor switching on battery
-- CPU max frequency for AC and battery (dynamic, no reboot)
-- Bluetooth disable on battery
-- Wi-Fi disable on battery
-- Refresh rate switching on battery (60→30 Hz)
-- Live CPU frequency and governor display
-- Current refresh rate
+**Apply** validates and saves pending edits. **Cancel** closes the window and discards pending edits.
+Live readings continue while settings are open. The desktop launcher accepts `--preferences`,
+`--status` prints one status line, and `--cli` follows status over time.
 
 ## Uninstall
-
-From the tray menu: **Uninstall Battery Monitor** (confirms before removing).
-
-From the application menu: right-click Battery Monitor → **Uninstall**.
-
-Or from terminal:
 
 ```bash
 sudo /opt/battery-monitor/install.sh --uninstall
 ```
 
-This removes the application, launcher, autostart, and sudoers rule.
-Configuration and UART settings are preserved unless you choose to remove them.
+This stops and removes the monitoring service, launcher, autostart, and sudoers rule.
+The installer offers to preserve or remove the configuration. Battery history is preserved.
 
 ## Configuration
 
@@ -132,7 +98,11 @@ shutdown:
   enable: true
   low_percent: 10        # Shutdown below this % (on battery only)
   confirm_seconds: 30    # Must stay below for this long
-  clear_percent: 25      # Reset trip once battery rises above this
+  clear_percent: 25      # Rearm command retries once charge has recovered
+  request_confirm_seconds: 10
+  low_request_codes: [1] # SunFounder documents 1 as low battery
+  low_volts: 7.00        # PiPower 5 percentage path also requires load-corrected voltage
+  command: sudo /sbin/shutdown -h now
 
 notifications:
   enable: true
@@ -149,7 +119,8 @@ power_saver:
   reduce_refresh_rate: false # HDMI 60→30 Hz
 
 pipower5:
-  battery_capacity_wh: 59.2  # Initial capacity; refined from full cycles
+  battery_capacity_wh: 59.2  # Expected battery-side capacity
+  use_learned_capacity: true
   soc_from_voltage: true     # Coulomb-counted charge with voltage anchors
   internal_resistance_ohm: 0.23  # Pack resistance for load correction
   empty_volts: 6.80          # Load-corrected pack voltage at 0 %
@@ -157,10 +128,12 @@ pipower5:
   soc_smoothing_samples: 20
   soc_resume_gap_seconds: 600  # Longer gaps restart the count from voltage
 
-shutdown:                    # (PiPower 5) its own shutdown request must
-  request_confirm_seconds: 10  # persist this long, on battery, to be honoured
-  low_volts: 7.00              # ... and the low_percent path also requires
-                               # the pack to be at or below this (load-corrected)
+pack_alerts:
+  min_volts: null
+  max_volts: null
+  max_charge_amps: null
+  max_discharge_amps: null
+  confirm_seconds: 10
 
 trace:
   enable: true               # Power flight recorder (see below)
@@ -177,20 +150,14 @@ mqtt:
   client_id: rp5-ups
 ```
 
-Changes made via the Settings dialog are saved automatically.
-Manual edits take effect after restarting the tray.
+The service reloads settings after a successful save. Invalid live edits leave the last valid
+configuration active. Existing standard Halt and Reboot settings carry forward. Choose one of those
+actions in Protection if an older configuration used a custom shutdown command.
 
-### Changing the serial port (V3P only)
-
-The default port `/dev/ttyAMA0` is correct for a Pi 5 with the V3P wired to
-GPIO14/15. If using a USB-serial adapter, edit the config file:
-
-```bash
-sudo nano /etc/battery-monitor/battery.conf
-```
-
-Change `port:` to `/dev/ttyUSB0` (or whichever device), then restart the tray.
-PiPower 5 users do not need to configure a serial port.
+Leave optional pack limits unset until they have been verified for the installed battery and HAT.
+Those limits trigger alerts after sustained readings. They do not control automatic shutdown.
+The documented hardware button request is distinct from a low-battery request. Enable any
+additional low-battery request code only after confirming it on the installed HAT firmware.
 
 ### Power trace (flight recorder)
 
@@ -213,56 +180,30 @@ tail -n 40 ~/.local/state/battery-monitor/trace.csv
 ```
 
 A hard power loss shows `bat_mv` or `pmic_5v` collapsing with no event
-line; an orderly shutdown shows a `Shutdown:` event. At one line per
+line; an orderly shutdown request is marked with its reason and outcome. At one line per
 second the file grows about 6 MB/day; rotation keeps disk use bounded.
 
-### State of charge (PiPower 5)
+### Charge estimation and runtime (PiPower 5)
 
-The PiPower 5 reports a percentage that is a straight line from 6.0 V to
-8.4 V, uncompensated for load; it overstates charge below about 7.2 V and
-jumps by 20 points between discharging and charging. battery-monitor
-instead integrates the battery current the UPS reports (coulomb counting),
-anchored at 0 % when the UPS issues its LOW_VOLTAGE shutdown request (or the
-load-corrected voltage reaches `empty_volts`) and at 100 % when charging
-completes, and learns the pack's real capacity from each full cycle
-(`~/.local/state/battery-monitor/soc.json`). The published `bat_percent`
-and runtime estimate use it; the raw UPS figure is kept as `ups_percent`.
-A restart continues the saved count if the gap was short; after a longer
-one (the machine was off while the UPS kept charging) the count restarts
-from the pack voltage, since nothing else can be known after the fact.
+The monitor integrates signed battery current and uses sustained voltage-based anchors to correct charge.
+It displays the UPS's raw percentage in the status data separately. The runtime estimate divides
+estimated usable battery-side energy by smoothed battery-side discharge power. An advisory reserve
+is deducted for the configured operating low point. Estimates are withheld while readings are
+unavailable or the discharge load has yet to settle. The reserve is an approximation and has no
+effect on shutdown decisions.
 
-After a fresh install the counter starts from the pack voltage and reads
-low until the first full charge sets the 100 % anchor; Settings shows "gauge
-not yet calibrated" until then, and the low-percentage shutdown path is held
-back by `shutdown.low_volts` so an uncalibrated gauge cannot power the
-machine off. The UPS's own LOW_VOLTAGE request is unaffected and remains the
-backstop.
+Expected capacity stays in the configuration file. Accepted empty-to-full measurements can refine
+a separate learned value. A different capacity inherited from an older state file is labeled
+**Source unknown** until a qualifying measurement replaces it. Full-to-normal-low observations
+are recorded for validation. Partial discharge contributes to throughput history without updating
+capacity. Gaps in telemetry break learning windows and are excluded from observed totals.
 
-### Full power-off on shutdown (Raspberry Pi 5)
+### Power cutoff on shutdown (Raspberry Pi 5)
 
-The PiPower 5 (SDSIG jumper on PI3V3) cuts its output when the Pi's 3.3 V
-rail drops after shutdown. A Pi 5 only drops it with `POWER_OFF_ON_HALT=1`
-in its bootloader; otherwise the UPS and the display stay on after the Pi
-halts. `install.sh` offers to set it, and Settings › UPS shows the state
-with an Enable button (it takes effect at the next reboot).
-
-### Battery capacity calibration (PiPower 5)
-
-The runtime estimate depends on the `battery_capacity_wh` setting in the
-UPS tab. The default is 59.2 Wh (two 10Ah MakerFocus packs in 2S at 7.4V,
-derated to ~80% usable). To calibrate for your actual packs:
-
-1. Fully charge the battery
-2. Disconnect external power and use the device normally
-3. Note the runtime and average output power shown in the tray or CLI
-4. When the device shuts down, calculate: `capacity = runtime_hours × average_watts`
-5. Enter the result in Battery Settings → UPS → Capacity
-
-For example, if the device ran for 3.5 hours at an average of 10W:
-`3.5 × 10 = 35 Wh`
-
-Battery capacity decreases with age, temperature, and charge cycles.
-Re-calibrate periodically for accurate estimates.
+The Protection tab shows the Pi bootloader's power-off-on-halt setting. The wiring and HAT
+configuration determine whether Linux halt actually removes HAT output. Verify the physical
+shutdown-sense connection and output behavior on an orderly halt. The software does not report
+that the HAT has disconnected output based on the EEPROM setting alone.
 
 ## File Locations
 
@@ -272,7 +213,9 @@ Re-calibrate periodically for accurate estimates.
 | `/usr/local/bin/battery-monitor` | Launcher script |
 | `/usr/share/applications/battery-monitor.desktop` | Menu entry |
 | `/etc/xdg/autostart/battery-monitor.desktop` | Login autostart |
-| `/etc/sudoers.d/battery-monitor` | Passwordless shutdown |
+| `/etc/sudoers.d/battery-monitor` | Limited shutdown and bootloader permissions |
+| `/etc/systemd/system/battery-monitor@.service` | Boot-started monitoring service |
+| `/run/battery-monitor/status.json` | Latest service snapshot |
 | `/etc/battery-monitor/battery.conf` | Configuration |
 | `$XDG_RUNTIME_DIR/battery-monitor-status.json` | Live UPS status (for external tools) |
 | `~/.local/state/battery-monitor/trace.csv` | Power trace (flight recorder), rotated |

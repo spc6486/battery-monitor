@@ -1,0 +1,19 @@
+[Unit]
+Description=Battery Monitor for %I
+After=local-fs.target
+StartLimitIntervalSec=60
+StartLimitBurst=6
+
+[Service]
+Type=simple
+User=%i
+RuntimeDirectory=battery-monitor
+RuntimeDirectoryMode=0750
+EnvironmentFile=-/etc/battery-monitor/backend.env
+ExecStart=/usr/bin/python3 /opt/battery-monitor/battery-monitor.py --service
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=12
+
+[Install]
+WantedBy=multi-user.target
