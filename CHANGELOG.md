@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.2
+
+- Fix the PiPower 5 voltage-to-charge lookup, which could report 0% below
+  full voltage. Recalculate the saved charge estimate once from live
+  telemetry while preserving capacity measurements and energy totals.
+
 ## 2.3.1
 
 - Open Battery Monitor Settings taller on displays with room for the Protection

@@ -62,7 +62,7 @@ except ImportError:
 # ═══════════════════════════════════════════════════════════════
 
 APP_ID = "battery-monitor"
-VERSION = "2.3.1"
+VERSION = "2.3.2"
 CONFIG_PATH = "/etc/battery-monitor/battery.conf"
 POWEROFF_HELPER = "/opt/battery-monitor/power-off-on-halt.sh"
 
@@ -580,8 +580,10 @@ class SocEstimator:
         self.last_measurement_at = None
         self.last_discharge = None
         lo, hi = 3.40 * 2, 4.20 * 2
-        self._curve = [(self.empty_v + (v * 2 - lo) / (hi - lo) *
-                        (self.full_v - self.empty_v), pct) for v, pct in self._CELL_CURVE]
+        self._curve = sorted(
+            (self.empty_v + (v * 2 - lo) / (hi - lo) * (self.full_v - self.empty_v), pct)
+            for v, pct in self._CELL_CURVE
+        )
         self._load_state()
 
     @property
@@ -626,6 +628,10 @@ class SocEstimator:
         if self.q_ah is not None and saved_capacity:
             self.q_ah *= self.capacity_ah / saved_capacity
         self.calibrated = state.get("calibrated") is True
+        if state.get("schema") == 2:
+            # Recalculate charge from the first valid sample after the curve fix.
+            self.q_ah = None
+            self.calibrated = False
         self._saved_t = plausible_number(state.get("time"))
         self.measurements = int(plausible_number(state.get("accepted_measurements"), 0))
         stamp = state.get("last_measurement_at")
@@ -653,7 +659,7 @@ class SocEstimator:
         if not force and self._last_save is not None and now - self._last_save < 60:
             return
         self._last_save = now
-        state = dict(self.status(), schema=2, q_ah=self.q_ah, capacity_ah=self.capacity_ah,
+        state = dict(self.status(), schema=3, q_ah=self.q_ah, capacity_ah=self.capacity_ah,
                      legacy_capacity_ah=self.legacy_ah, since_empty_ah=self._charge_ah,
                      calibrated=self.calibrated,
                      time=self._last_observed_wall if self._last_observed_wall is not None else self._saved_t)

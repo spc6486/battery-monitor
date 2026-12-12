@@ -119,6 +119,51 @@ class CapacityTest(unittest.TestCase):
             self.assertEqual(stored["legacy_capacity_ah"], 7)
             self.assertEqual(stored["capacity_ah"], 8)
 
+    def test_voltage_curve_interpolates_between_empty_and_full(self):
+        soc = monitor.SocEstimator()
+        for volts, percent in ((6.70, 0), (6.80, 0), (7.16, 5), (7.26, 7.5),
+                               (7.68, 50), (8.22, 90), (8.40, 100), (8.50, 100)):
+            with self.subTest(volts=volts):
+                self.assertAlmostEqual(soc.ocv_percent(volts), percent)
+
+    def test_bad_schema_two_estimate_reseeds_once_from_bookmac_readings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "soc.json"
+            path.write_text(json.dumps({"schema": 2, "capacity_ah": 8,
+                                        "q_ah": 0.037454528847, "calibrated": False,
+                                        "charged_ah": 3.75368, "discharged_ah": 1.49667,
+                                        "charged_wh": 30.29253, "discharged_wh": 11.18202,
+                                        "time": self.clock()}))
+            soc = monitor.SocEstimator(state_path=str(path), clock=self.clock, wall_clock=self.clock)
+            self.assertEqual(self.reading(soc, 8276, 196, True, True), (91, 8231))
+            self.assertFalse(soc.calibrated)
+            self.assertEqual(soc.measurements, 0)
+            self.assertIsNone(soc.last_measurement_at)
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["schema"], 3)
+            self.assertEqual(saved["charged_ah"], 3.75368)
+            self.assertEqual(saved["discharged_ah"], 1.49667)
+            self.assertEqual(saved["charged_wh"], 30.29253)
+            self.assertEqual(saved["discharged_wh"], 11.18202)
+
+            resumed = monitor.SocEstimator(state_path=str(path), clock=self.clock, wall_clock=self.clock)
+            self.assertEqual(self.reading(resumed, 7750, 500, True, True)[0], 91)
+
+    def test_reseed_preserves_learned_capacity_and_measurement_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "soc.json"
+            history = {"learned_capacity_ah": 7.5, "accepted_measurements": 2,
+                       "last_measurement_at": "2026-12-01T12:00:00Z",
+                       "last_full_to_low": {"ah": 7.2, "wh": 52.0}}
+            path.write_text(json.dumps(dict(history, schema=2, q_ah=0, capacity_ah=7.5,
+                                           calibrated=True, time=self.clock())))
+            soc = monitor.SocEstimator(state_path=str(path), clock=self.clock, wall_clock=self.clock)
+            self.assertEqual(self.reading(soc, 8276, 196, True, True)[0], 91)
+            self.assertEqual(soc.capacity_source, "learned")
+            self.assertAlmostEqual(soc.q_ah / soc.capacity_ah, 0.9060666667)
+            saved = json.loads(path.read_text())
+            self.assertEqual({key: saved[key] for key in history}, history)
+
     def test_qualified_charge_counts_once(self):
         soc = monitor.SocEstimator(clock=self.clock)
         for _ in range(23):
