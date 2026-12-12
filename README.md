@@ -47,6 +47,9 @@ Requires Raspberry Pi OS Bookworm or later. The desktop tray and preferences win
 
 ## Install
 
+See the [installation guide](docs/install.md) for I2C and UART setup,
+[upgrade instructions](docs/install.md#updating), and service checks.
+
 ```bash
 tar xzf battery-monitor.tar.gz
 cd battery-monitor
@@ -198,6 +201,19 @@ a separate learned value. A different capacity inherited from an older state fil
 are recorded for validation. Partial discharge contributes to throughput history without updating
 capacity. Gaps in telemetry break learning windows and are excluded from observed totals.
 
+#### Upgrading to 2.3.2
+
+Earlier versions could show 0% on a charging PiPower 5 because the voltage
+table ran in the opposite direction to the lookup. Version 2.3.2 sorts
+the voltage points from low to high before interpolating between them.
+
+Keep the existing `soc.json`. When the monitor loads schema 2, it recalculates
+charge from the first valid load-corrected voltage reading. The percentage
+may jump even if the battery voltage barely changes. The monitor saves the
+result as schema 3 so subsequent starts skip this migration. Learned capacity,
+measurement history and cumulative charge and discharge totals (Ah and Wh)
+are preserved. No manual reset is needed.
+
 ### Power cutoff on shutdown (Raspberry Pi 5)
 
 The Protection tab shows the Pi bootloader's power-off-on-halt setting. The wiring and HAT
@@ -215,6 +231,7 @@ that the HAT has disconnected output based on the EEPROM setting alone.
 | `/etc/xdg/autostart/battery-monitor.desktop` | Login autostart |
 | `/etc/sudoers.d/battery-monitor` | Limited shutdown and bootloader permissions |
 | `/etc/systemd/system/battery-monitor@.service` | Boot-started monitoring service |
+| `/etc/battery-monitor/backend.env` | Optional service backend selection for PiPower 5 |
 | `/run/battery-monitor/status.json` | Latest service snapshot |
 | `/etc/battery-monitor/battery.conf` | Configuration |
 | `$XDG_RUNTIME_DIR/battery-monitor-status.json` | Live UPS status (for external tools) |
@@ -248,6 +265,21 @@ lockups under load).
 These hardware caps define the envelope within which the dynamic power saver
 operates. For example, if `arm_freq=1200` is set in config.txt, the "CPU max
 on AC" dropdown in Settings will cap at 1200 MHz instead of 2400 MHz.
+
+## Running the tests
+
+From the repository root, use the system Python with the GTK dependencies
+listed in the [installation guide](docs/install.md#system-packages).
+
+```bash
+/usr/bin/python3 -B -m unittest discover -s tests -v
+```
+
+The 17 tests in 2.3.2 run without a UPS or desktop session. They simulate
+shutdown requests, so the log includes expected shutdown failures. Check
+for a final `OK`. The PiPower 5 regression test starts with a near-empty
+saved estimate and verifies that 8.276 V at +196 mA produces 91% while
+charging. It also checks that restarting preserves the corrected estimate.
 
 ## License
 

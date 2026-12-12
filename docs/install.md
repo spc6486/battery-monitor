@@ -1,159 +1,144 @@
-# Installation Guide
+# Installing Battery Monitor
 
-## Prerequisites
+Use the Raspberry Pi desktop account that will run the monitor and own its
+[configuration and history](../README.md#file-locations). The installer needs
+sudo access and an internet connection for apt. It stops if the service is
+already enabled for another account.
 
-- Raspberry Pi (Pi 3, Pi 4, Pi 5 — see README for compatibility)
-- SunFounder PiPower 5 (I2C) or MakerFocus UPSPack V3/V3P (UART)
-- Internet connection (for apt packages)
+## Before installing
 
-## Quick Install
+- **SunFounder PiPower 5 (I2C)** — Enable I2C in Raspberry Pi Configuration
+  or `sudo raspi-config` and check that `/dev/i2c-1` exists before installing.
+  The installer checks bus 1 at address `0x5c`. If it detects the board or
+  finds a saved PiPower 5 selection, it skips UART and serial console changes.
+  If neither check succeeds, it proceeds with serial setup.
+- **MakerFocus UPSPack V3/V3P (UART)** — The installer frees the serial
+  console for the UPS. On Pi 5 it enables UART0 on GPIO14/15. Pi 4 and
+  Pi 400 need no additional overlay. On Pi 3 and Zero 2 W it disables
+  Bluetooth to free the PL011 UART. Plan for a reboot after UART changes.
+
+## Install
+
+From the root of a complete checkout or extracted source archive, run
 
 ```bash
-tar xzf battery-monitor.tar.gz
-cd battery-monitor
 ./install.sh
 ```
 
-## What the installer does
+Follow the prompts and reboot if requested. On Pi 5, review the
+[power cutoff settings](../README.md#power-cutoff-on-shutdown-raspberry-pi-5)
+before enabling the optional bootloader change.
 
-### 1. Install system packages
+### System packages
 
-```
-python3-gi python3-serial python3-yaml
+The installer uses apt to install the following packages for the system Python.
+
+```text
+python3-gi python3-serial python3-yaml python3-smbus2 i2c-tools
 gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1
 libayatana-appindicator3-1 libnotify-bin
 ```
 
-No Python virtual environment needed — all dependencies come from apt.
+### Service and desktop
 
-### 2. Configure UART (auto-detects Pi model)
+The installer copies the application to `/opt/battery-monitor/`, installs
+the `battery-monitor` launcher and enables `battery-monitor@<user>.service`.
+The service reads the UPS and handles shutdown protection from boot. The
+tray starts at desktop login. The tray and CLI read the service snapshot
+in `/run/battery-monitor/status.json`.
 
-The installer reads `/proc/device-tree/model` and applies the appropriate
-UART configuration:
+The installer adds the account to the available `i2c` and `dialout` groups.
+It grants limited passwordless access to halt, reboot and the bootloader
+helper. It also disables the vendor PiPower 5 service and autostart entries
+to avoid duplicate monitoring.
 
-- **Pi 5:** Adds `dtparam=uart0=on` to redirect UART0 to GPIO14/15
-- **Pi 4 / Pi 400:** No overlay needed — PL011 already on GPIO14/15
-- **Pi 3 / Zero 2 W:** Adds `dtoverlay=disable-bt` to free PL011 from Bluetooth
+For PiPower 5 the installer records `BATTERY_MONITOR_BACKEND=pipower5` in
+`/etc/battery-monitor/backend.env`. The service reads this optional file
+at startup. User settings live in `/etc/battery-monitor/battery.conf`.
 
-Common to all models:
-- Removes `console=serial0,...` from cmdline.txt
-- Adds user to `dialout` group
-- Runs `raspi-config nonint do_serial 2` (disable console, keep hardware)
+## Updating
 
-These changes require a reboot to take effect.
+Use the same account as the original installation. From your Git checkout,
+run `git status --short` and save any local changes before updating. For a
+clean checkout on `main`, run
 
-### 3. Remove old installation artifacts
+```bash
+git pull --ff-only origin main && ./install.sh
+```
 
-If you previously had the ChatGPT-based `~/ups-v3p` setup, the installer
-will offer to remove it along with its systemd service and autostart entries.
+For an archive install, extract the complete new source into a separate
+directory and run `./install.sh` there. The installer stops the old service,
+replaces the application files, preserves the YAML configuration and starts
+the service again. Log back into the desktop to start the updated tray.
 
-### 4. Install application files
+Keep `~/.local/state/battery-monitor/soc.json`. The
+[2.3.2 migration](../README.md#upgrading-to-232) corrects the PiPower 5
+charge estimate once while retaining capacity history and energy totals.
 
-- `/opt/battery-monitor/` — application directory
-- `/usr/local/bin/battery-monitor` — CLI/GUI launcher script
+## Verify the installation
 
-### 5. Create menu and autostart entries
+Run these commands as the installation account on the Pi.
 
-- `/usr/share/applications/battery-monitor.desktop` — desktop menu entry under Preferences
-- `/etc/xdg/autostart/battery-monitor.desktop` — starts the tray app automatically on login (with a 3-second delay to wait for the panel)
+```bash
+cat /opt/battery-monitor/VERSION
+systemctl is-active "battery-monitor@$(id -un).service"
+battery-monitor --status
+```
 
-### 6. Create default configuration
+For 2.3.2, expect `2.3.2`, `active` and a current reading once telemetry
+arrives. Use `battery-monitor --cli` to follow changes. The percentage
+depends on the battery and load.
 
-- `/etc/battery-monitor/battery.conf` — YAML config for serial port, thresholds, and optional MQTT
+## Troubleshooting
 
-### 7. Configure passwordless shutdown
+### No current reading
 
-- `/etc/sudoers.d/battery-monitor` — allows the monitor to call `shutdown` without a password prompt
+Check the service log first.
 
-## File locations
+```bash
+journalctl -b -u "battery-monitor@$(id -un).service" -n 50 --no-pager
+```
 
-### Application
+**PiPower 5** — Check the I2C device, group membership and saved backend.
 
-| Path | Contents |
-|------|----------|
-| `/opt/battery-monitor/` | Application files |
-| `/usr/local/bin/battery-monitor` | Launcher script |
-| `/usr/share/applications/battery-monitor.desktop` | Menu entry |
-| `/etc/xdg/autostart/battery-monitor.desktop` | Autostart entry |
-| `/etc/sudoers.d/battery-monitor` | Sudo rules |
-| `/etc/battery-monitor/battery.conf` | Configuration |
+```bash
+ls -l /dev/i2c-1
+id -nG
+cat /etc/battery-monitor/backend.env
+```
 
-### UART configuration (written by installer)
+If the device is missing, check I2C enablement and reboot if prompted.
+If the backend selection is missing, check the board connection and rerun
+the installer once I2C is available. For a persistent 0% reading, check
+voltage and current in **Diagnostics** and verify the installed version
+before considering a battery reset.
 
-| Path | Contents | Needs reboot |
-|------|----------|:------------:|
-| `/boot/firmware/config.txt` | `dtparam=uart0=on` | Yes |
-| `/boot/firmware/cmdline.txt` | Serial console removal | Yes |
+**Serial UPS** — Check the port configured in `battery.conf` (default
+`/dev/ttyAMA0`), membership in `dialout` and whether another program has
+the port open.
 
-### Settings written by the app
+```bash
+ls -l /dev/ttyAMA0
+id -nG
+sudo fuser -v /dev/ttyAMA0
+```
 
-| Path | Contents | Needs reboot |
-|------|----------|:------------:|
-| `/etc/battery-monitor/battery.conf` | Thresholds, power saver options | No |
+Battery Monitor itself may appear in the output. If another service owns
+the port, identify it before making changes. Reboot after UART changes
+and log in again after group changes.
+
+### No tray icon
+
+Check the service with `battery-monitor --status`. If readings are current,
+check that the panel has a system tray widget and log out and back in.
+Open settings directly with `battery-monitor --preferences`.
 
 ## Uninstall
-
-Three ways to uninstall:
-
-**From the application menu:** Right-click "Battery Monitor" → **Uninstall Battery Monitor**.
-
-**From the terminal:**
 
 ```bash
 sudo /opt/battery-monitor/install.sh --uninstall
 ```
 
-This removes the application, launcher, menu entry, autostart, and sudoers rule. It preserves:
-
-- UART configuration in `/boot/firmware/config.txt`
-- Configuration file (you'll be asked)
-
-## Updating
-
-```bash
-pkill -f battery-monitor
-cd ~/battery-monitor
-git pull   # or extract new tarball
-./install.sh
-battery-monitor
-```
-
-The installer overwrites application files but preserves configuration.
-
-## Troubleshooting
-
-### No tray icon
-
-The system tray widget must be enabled in wf-panel-pi (it is by default). The app uses AppIndicator/StatusNotifierItem — it's not a panel plugin.
-
-### Tray shows "not connected"
-
-Check the serial port:
-
-```bash
-ls -l /dev/ttyAMA0
-battery-monitor --cli
-```
-
-If the device doesn't exist, verify UART is enabled:
-
-```bash
-grep 'dtparam=uart0=on' /boot/firmware/config.txt
-grep 'console=serial0' /boot/firmware/cmdline.txt   # should return nothing
-```
-
-### Permission denied on serial port
-
-```bash
-groups    # should include 'dialout'
-sudo usermod -a -G dialout $USER
-sudo reboot
-```
-
-### Something else using the port
-
-```bash
-sudo fuser -v /dev/ttyAMA0
-```
-
-Kill whatever process is holding it, then restart the monitor.
+The uninstaller removes the service, backend selection, application,
+launcher, desktop entries and sudoers rule. It prompts about removing
+the YAML configuration. Battery history and UART boot settings remain.
