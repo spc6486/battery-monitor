@@ -28,6 +28,9 @@ class Clock:
 
 class GuardTest(unittest.TestCase):
     def setUp(self):
+        journal = patch.object(monitor, "_journal")
+        journal.start()
+        self.addCleanup(journal.stop)
         self.clock = Clock()
         self.actions = []
         self.guard = monitor.ShutdownGuard(
@@ -257,7 +260,7 @@ class ServiceTest(unittest.TestCase):
             config = pathlib.Path(tmp) / "battery.conf"
             status = pathlib.Path(tmp) / "status.json"
             config.write_text('shutdown:\n  command: sudo /sbin/shutdown -h now "UPS low battery"\n')
-            with patch.multiple(monitor, CONFIG_PATH=str(config), SERVICE_STATUS=str(status)):
+            with patch.multiple(monitor, CONFIG_PATH=str(config), SERVICE_STATUS=str(status), SESSION_DIR=tmp):
                 service = monitor.MonitorService()
                 self.assertTrue(service.guard.command_supported)
                 self.assertFalse(service.guard.reboot)
@@ -266,6 +269,7 @@ class ServiceTest(unittest.TestCase):
                             telemetry_valid=True, output_power_w=7.25, estimated_runtime_min=135,
                             timestamp=1000, shutdown_request=0, is_charging=False)
                 service.publish(data)
+                self.assertEqual(status.read_bytes(), (pathlib.Path(tmp) / "battery-monitor-status.json").read_bytes())
                 saved = json.loads(status.read_text())
                 for field in data:
                     self.assertEqual(saved[field], data[field])
@@ -283,6 +287,66 @@ class ServiceTest(unittest.TestCase):
         self.assertFalse(alerts.update(high, limits, 5))
         self.assertFalse(alerts.update({}, limits, 6))
         self.assertFalse(alerts.active)
+
+
+class EfficiencyTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = pathlib.Path(tmp.name) / "trace.csv"
+        self.cfg = monitor._deep_copy(monitor.DEFAULT_CONFIG)
+        self.cfg["trace"]["path"] = str(self.path)
+        self.data = dict(telemetry_valid=True, ac_power=True, is_charging=False,
+                         bat_percent=80, ocv_mv=8000, shutdown_request=0, vout_volts=5.2)
+        self.trace = monitor.PowerTrace(self.cfg)
+        self.addCleanup(self.trace._close)
+
+    def test_adaptive_and_urgent(self):
+        clock = Clock()
+        with patch.object(monitor.time, "monotonic", clock), patch.object(
+                self.trace, "_pmic", return_value=("5.2", "0xe0000")) as probe, patch.object(
+                self.trace, "_display_off", return_value=True), patch.object(monitor.os, "fsync") as sync:
+            for _ in range(20):
+                self.trace.record(self.data)
+                clock.advance(1)
+            self.assertEqual(probe.call_count, 11)
+            self.assertEqual(sync.call_count, 12)
+            self.assertEqual(len(self.path.read_text().splitlines()), 21)
+            self.assertEqual(self.path.read_text().splitlines()[-1].split(",")[12:14], ["", ""])
+            for change in (dict(ac_power=False), dict(is_charging=True), dict(shutdown_request=1),
+                           dict(telemetry_valid=False), dict(vout_volts=4), dict(bat_percent=5)):
+                self.assertFalse(self.trace._stable(dict(self.data, **change)))
+                self.trace.record(dict(self.data, **change))
+            self.trace.mark("guard")
+            self.assertEqual(probe.call_count, 18)
+            self.assertEqual(sync.call_count, 19)
+
+    def test_full_diagnostics(self):
+        self.cfg["trace"]["adaptive"] = False
+        self.trace.update_config(self.cfg)
+        with patch.object(self.trace, "_pmic", return_value=("5.2", "0x0")) as probe, patch.object(
+                monitor.os, "fsync") as sync:
+            for _ in range(12):
+                self.trace.record(self.data)
+            self.assertEqual((probe.call_count, sync.call_count), (12, 12))
+
+    def test_unrelated_reload_preserves_confirmations(self):
+        path = self.path.with_suffix(".conf")
+        path.write_text("{}")
+        with patch.object(monitor, "CONFIG_PATH", str(path)):
+            service = monitor.MonitorService()
+            service.guard._request = (1, 100)
+            service.guard._low_since = 100
+            service.config_stamp = None
+            path.write_text("trace: {adaptive: false}")
+            service.reload_config()
+            self.assertEqual(service.guard._request, (1, 100))
+            self.assertEqual(service.guard._low_since, 100)
+            service.config_stamp = None
+            path.write_text("shutdown: {low_percent: 8}")
+            service.reload_config()
+            self.assertIsNone(service.guard._request)
+            self.assertIsNone(service.guard._low_since)
 
 
 if __name__ == "__main__":

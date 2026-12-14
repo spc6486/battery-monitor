@@ -15,11 +15,15 @@ THROUGHPUT_FIELDS = ("charged_ah", "discharged_ah", "charged_wh", "discharged_wh
 
 
 def atomic_json(path, data, durable=False):
+    atomic_text(path, json.dumps(data, allow_nan=False), durable)
+
+
+def atomic_text(path, payload, durable=False):
     directory = os.path.dirname(path)
     with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as stream:
         name = stream.name
         try:
-            json.dump(data, stream, allow_nan=False)
+            stream.write(payload)
             stream.flush()
             if durable:
                 os.fsync(stream.fileno())

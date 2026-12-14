@@ -75,6 +75,12 @@ Keep `~/.local/state/battery-monitor/soc.json`. The
 [2.3.2 migration](../README.md#upgrading-to-232) corrects the PiPower 5
 charge estimate once while retaining capacity history and energy totals.
 
+Version 2.4.0 defaults to [adaptive trace diagnostics](../README.md#power-trace-flight-recorder)
+even when the previous configuration omitted the new trace keys. For full
+diagnostic sampling and per-row synchronization, set `adaptive: false` in
+the `trace` section. Review [display compatibility](../README.md#display-compatibility)
+before reusing a configuration with another display controller.
+
 ## Verify the installation
 
 Run these commands as the installation account on the Pi.
@@ -85,7 +91,7 @@ systemctl is-active "battery-monitor@$(id -un).service"
 battery-monitor --status
 ```
 
-For 2.3.2, expect `2.3.2`, `active` and a current reading once telemetry
+For 2.4.0, expect `2.4.0`, `active` and a current reading once telemetry
 arrives. Use `battery-monitor --cli` to follow changes. The percentage
 depends on the battery and load.
 

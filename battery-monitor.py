@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 
 from battery_core import (BatteryLoad, MAX_SAMPLE_GAP, NOMINAL_VOLTS, POLL_SECONDS,
-                          STATUS_MAX_AGE, Throughput, atomic_json, plausible_number,
+                          STATUS_MAX_AGE, Throughput, atomic_json, atomic_text, plausible_number,
                           runtime_minutes, sample_age, utc_now)
 
 import gi
@@ -62,7 +62,7 @@ except ImportError:
 # ═══════════════════════════════════════════════════════════════
 
 APP_ID = "battery-monitor"
-VERSION = "2.3.2"
+VERSION = "2.4.0"
 CONFIG_PATH = "/etc/battery-monitor/battery.conf"
 POWEROFF_HELPER = "/opt/battery-monitor/power-off-on-halt.sh"
 
@@ -84,6 +84,7 @@ def power_off_on_halt_state():
 # Status file for external consumers (e.g. serial bridge)
 _runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 SERVICE_STATUS = "/run/battery-monitor/status.json"
+SESSION_DIR = f"/run/user/{os.getuid()}"
 STATE_PATH = os.path.expanduser("~/.local/state/battery-monitor/soc.json")
 RESET_REQUEST = os.path.join(os.path.dirname(STATE_PATH), "reset-learning.json")
 REFRESH_STATUS = os.path.join(_runtime, "battery-monitor-refresh.json")
@@ -175,8 +176,9 @@ DEFAULT_CONFIG = {
     },
     "trace": {
         # Power flight recorder: one CSV line per interval with the UPS
-        # readings and the Pi 5 PMIC's own 5 V input voltage, flushed to
-        # disk each line so it survives a sudden power loss.
+        # readings. Only stable AC operation qualifies for lighter diagnostics.
+        "adaptive": True,
+        "sync_seconds_ac": 5,
         "enable": True,
         "interval_s": 1,
         "path": "~/.local/state/battery-monitor/trace.csv",
@@ -1201,13 +1203,11 @@ def _soc_temp_c():
 
 
 class PowerTrace:
-    """Append one line per interval to a CSV file, fsync'd, so that the
-    seconds before a sudden power loss are on disk afterwards.  Uses the
-    readings the backend already took (no extra I2C traffic) plus the
-    Pi 5 PMIC's EXT5V_V reading and get_throttled from vcgencmd."""
+    """Record UPS readings with adaptive PMIC probes and bounded AC batching."""
 
     def __init__(self, cfg):
-        self._last_write = 0.0
+        self._last_write = float("-inf")
+        self._dirty = False
         self._last_data = None
         self._pmic_ok = True
         self._pmic_retry_at = 0.0
@@ -1216,6 +1216,13 @@ class PowerTrace:
 
     def update_config(self, cfg):
         tr = cfg.get("trace", {})
+        self.adaptive = tr.get("adaptive", True) is True
+        self.sync_ac = plausible_number(tr.get("sync_seconds_ac", 5), 0, 0, 10)
+        self.low_pct = cfg["shutdown"]["low_percent"]
+        self.low_mv = cfg["shutdown"]["low_volts"] * 1000
+        self._stable_since = None
+        self._next_probe = self._next_sync = 0
+        self._mode = None
         self.enabled = bool(tr.get("enable", True))
         self.interval = max(0.2, float(tr.get("interval_s", 1)))
         self.path = os.path.expanduser(
@@ -1226,6 +1233,13 @@ class PowerTrace:
 
     def _close(self):
         if self._fh:
+            try:
+                if self._dirty:
+                    os.fsync(self._fh.fileno())
+            except OSError as error:
+                _journal(f"Trace sync failed: {error}")
+            finally:
+                self._dirty = False
             try:
                 self._fh.close()
             except Exception:
@@ -1282,7 +1296,7 @@ class PowerTrace:
             return "", ""
         volts, thr = "", ""
         try:
-            out = subprocess.run(["vcgencmd", "pmic_read_adc"],
+            out = subprocess.run(["vcgencmd", "pmic_read_adc", "EXT5V_V"],
                                  capture_output=True, text=True, timeout=2).stdout
             for line in out.splitlines():
                 if "EXT5V_V" in line:
@@ -1306,10 +1320,41 @@ class PowerTrace:
             return "1" if v else "0"
         return str(v)
 
-    def _write(self, data, event):
+    def _stable(self, data):
+        return (self.adaptive and data.get("telemetry_valid") is True
+                and data.get("ac_power") is True and data.get("is_charging") is False
+                and data.get("shutdown_request") == 0 and not data.get("pack_alerts")
+                and (data.get("bat_percent") or 0) > self.low_pct
+                and (data.get("ocv_mv") or 0) > self.low_mv
+                and 4.75 <= (data.get("vout_volts") or 0) <= 5.5)
+
+    @staticmethod
+    def _display_off():
+        paths = glob.glob("/sys/class/drm/card*-HDMI-*/enabled")
+        if not paths:
+            return False
+        try:
+            for path in paths:
+                with open(path) as f:
+                    if f.read().strip() != "disabled":
+                        return False
+            return True
+        except OSError:
+            return False
+
+    def _write(self, data, event, stable=False):
         if not self._open():
             return
-        volts, thr = self._pmic()
+        now = time.monotonic()
+        volts = thr = ""
+        if not stable or now >= self._next_probe:
+            volts, thr = self._pmic()
+            try:
+                if not (4.75 <= float(volts) <= 5.5) or int(thr, 16) & 0xf:
+                    stable = False
+            except ValueError:
+                stable = False
+            self._next_probe = now + ((10 if self._display_off() else 5) if stable else 0)
         row = [
             time.strftime("%Y-%m-%dT%H:%M:%S") + f".{int((time.time() % 1) * 10)}",
             event or "",
@@ -1330,8 +1375,11 @@ class PowerTrace:
         ]
         try:
             self._fh.write(",".join(row) + "\n")
-            self._fh.flush()
-            os.fsync(self._fh.fileno())
+            self._dirty = True
+            if not stable or now >= self._next_sync:
+                os.fsync(self._fh.fileno())
+                self._dirty = False
+                self._next_sync = now + self.sync_ac if stable else 0
         except Exception as e:
             print(f"trace: write failed: {e}", file=sys.stderr)
             self._close()
@@ -1342,10 +1390,21 @@ class PowerTrace:
         if not self.enabled or data is None:
             return
         self._last_data = data
-        now = time.time()
-        if now - self._last_write >= self.interval:
+        now = time.monotonic()
+        safe = self._stable(data)
+        mode = (data.get("ac_power"), data.get("is_charging"),
+                data.get("shutdown_request"), safe)
+        changed = mode != self._mode
+        self._mode = mode
+        if not safe or changed:
+            self._stable_since = now
+        stable = safe and now - self._stable_since >= 10
+        # The service already supplies one sample per second. Worker scheduling
+        # jitter must not skip alternate records at the default interval.
+        if (changed or self.interval <= POLL_SECONDS or now - self._last_write >= self.interval
+                or (self._dirty and now >= self._next_sync)):
             self._last_write = now
-            self._write(data, None)
+            self._write(data, None, stable)
 
     def mark(self, event):
         """Write a line immediately with an event marker (shutdown guard)."""
@@ -1684,6 +1743,7 @@ class MonitorService:
             kind, value = self.output.get()
             try:
                 if kind == "stop":
+                    trace._close()
                     return
                 if kind == "config":
                     trace.update_config(value)
@@ -1709,7 +1769,8 @@ class MonitorService:
             self.event("Configuration reload failed")
             return
         old, self.cfg = self.cfg, new
-        self.guard.update_config(new)
+        if old["shutdown"] != new["shutdown"]:
+            self.guard.update_config(new)
         if self.backend:
             old_battery = {key: value for key, value in old["pipower5"].items()
                            if key not in ("battery_capacity_wh", "use_learned_capacity")}
@@ -1758,7 +1819,7 @@ class MonitorService:
                       shutdown_command_supported=self.guard.command_supported,
                       events=list(self.events), pack_alerts=sorted(self.alarms.active))
         record["cpu_freq_mhz"] = freq_khz_to_mhz(get_current_freq())
-        session_dir = f"/run/user/{os.getuid()}"
+        session_dir = SESSION_DIR
         try:
             with open(os.path.join(session_dir, "battery-monitor-refresh.json")) as stream:
                 refresh = json.load(stream)
@@ -1766,10 +1827,11 @@ class MonitorService:
             record["refresh_hz"] = refresh.get("refresh_hz") if age is not None and age <= 45 else None
         except (OSError, ValueError, AttributeError):
             record["refresh_hz"] = None
-        atomic_json(SERVICE_STATUS, record)
+        payload = json.dumps(record, allow_nan=False)
+        atomic_text(SERVICE_STATUS, payload)
         if os.path.isdir(session_dir):
             try:
-                atomic_json(os.path.join(session_dir, "battery-monitor-status.json"), record)
+                atomic_text(os.path.join(session_dir, "battery-monitor-status.json"), payload)
             except OSError as error:
                 _journal(f"Cannot publish compatibility status: {error}")
         self.enqueue("sample", record)
@@ -2425,6 +2487,7 @@ class BatteryTray:
         self._power_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="power-saver")
         self._power_future = None
         self._refresh_retries = 0
+        self._last_icon = self._last_label = None
         self._build_indicator()
         self._build_menu()
         self._update_ui()
@@ -2502,7 +2565,8 @@ class BatteryTray:
             self._warned_stale = False
             pct, ac = data["bat_percent"], data["ac_power"]
             self._set_icon(get_best_icon(pct, ac and data.get("is_charging") is True))
-            if self._power_future is None or self._power_future.done():
+            if (ac is not None and ac != self.power._prev_ac and self.power.has_any_action()
+                    and (self._power_future is None or self._power_future.done())):
                 self._power_future = self._power_worker.submit(self.power.tick, data)
             nf = self.cfg["notifications"]
             if ac or pct > nf["warn_percent"] + 3:
@@ -2520,12 +2584,17 @@ class BatteryTray:
             self._notify("Automatic shutdown unavailable", "Check Battery Monitor protection settings.",
                          "battery-caution")
         self._shutdown_failure = failed
-        self.mi_status.set_label(label)
-        if self.settings:
+        if label != self._last_label:
+            self.mi_status.set_label(label)
+            self._last_label = label
+        if self.settings and self.settings.get_visible():
             self.settings.show_status(data)
         return True
 
     def _set_icon(self, name):
+        if name == self._last_icon:
+            return
+        self._last_icon = name
         if self.indicator:
             self.indicator.set_icon_full(name, "Battery status")
         elif self.status_icon:

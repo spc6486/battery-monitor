@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.4.0
+
+- Reduce diagnostic subprocesses and disk syncs on stable AC. Keep one-second
+  battery polling, status publication, shutdown decisions and battery state checkpoints.
+- Serialize both status snapshots once. Avoid redundant tray updates.
+- Preserve pending shutdown confirmation across unrelated configuration reloads.
+- Isolate the compatibility status file in tests. Cover AC batching, urgent
+  transitions, full diagnostics and shutdown timer persistence.
+
 ## 2.3.2
 
 - Fix the PiPower 5 voltage-to-charge lookup, which could report 0% below

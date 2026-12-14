@@ -1,5 +1,7 @@
 # Battery Monitor
 
+**Version 2.4.0** · [Release notes](CHANGELOG.md)
+
 Battery monitoring, orderly shutdown, and GTK preferences for Raspberry Pi.
 The boot service owns sampling and protection. The tray, preferences window,
 and command line read its status.
@@ -12,9 +14,9 @@ and command line read its status.
 - **Low battery notification** at configurable warning level
 - **Native GTK preferences** with live readings, staged edits, and desktop menu access
 - **CLI mode** for headless/SSH monitoring
-- **Power saver** — independently toggle CPU governor, frequency cap, Bluetooth, Wi-Fi, and refresh rate on battery
+- **Power saver** — configure CPU and radio policies for AC and battery use
 - **Dynamic CPU capping** — set separate max CPU frequencies for AC and battery
-- **Refresh rate switching** — drops HDMI from 60Hz to 30Hz for power/thermal savings
+- **Optional 30 Hz preview** for compatible HDMI controllers. See [display compatibility](#display-compatibility).
 - **Live CPU monitoring** — real-time frequency display in the settings window
 - **Predictive runtime** — estimated remaining runtime (PiPower 5 only)
 - **Optional MQTT** publishing (disabled by default)
@@ -141,6 +143,8 @@ pack_alerts:
 trace:
   enable: true               # Power flight recorder (see below)
   interval_s: 1
+  adaptive: true
+  sync_seconds_ac: 5
   path: ~/.local/state/battery-monitor/trace.csv
   max_mb: 8                  # Rotate at this size
   keep: 3                    # Rotated files to keep
@@ -164,12 +168,26 @@ additional low-battery request code only after confirming it on the installed HA
 
 ### Power trace (flight recorder)
 
-When `trace.enable` is on, battery-monitor appends one CSV line per
-`interval_s` to `trace.csv` with the readings it already takes, plus the
-Pi 5 PMIC's own view of its 5 V input (`pmic_5v`, from
-`vcgencmd pmic_read_adc`) and the `get_throttled` flags. Every line is
-flushed and fsync'd, so after a sudden power loss the last seconds are on
-disk. Columns:
+Battery Monitor 2.4.0 keeps the one-second UPS, charge estimation, shutdown
+and status updates independent of the trace worker. Both status files receive
+the same serialized snapshot. The tray only updates changed labels and icons.
+
+With tracing enabled the default writes a row for each sample. After ten
+seconds of healthy AC operation with charging inactive, adaptive mode probes
+`vcgencmd pmic_read_adc EXT5V_V` and `get_throttled` about every five seconds
+(ten with HDMI disabled). Empty PMIC and throttling fields indicate no reading.
+Brief rail transients between probes can be missed. Temperature and UPS
+readings remain in each row. Battery operation, charging, low or missing
+readings, alerts and shutdown requests bypass this optimization.
+
+On stable AC, the trace worker requests a disk sync about every five seconds.
+Unexpected power loss can cost the latest unsynced diagnostic records. Events
+and power transitions trigger immediate writes and syncs. Set
+`trace.sync_seconds_ac: 0` for per-row sync or `trace.adaptive: false` for
+both per-row sync and full diagnostic sampling. The durable battery learning
+checkpoints retain their original cadence.
+
+Columns:
 
 ```
 time,event,ac,pct,bat_mv,bat_ma,out_mv,out_ma,in_mv,in_ma,charging,shutdown_req,pmic_5v,throttled,ups_pct,ocv_mv,temp_c
@@ -239,32 +257,32 @@ that the HAT has disconnected output based on the EEPROM setting alone.
 | `~/.local/state/battery-monitor/soc.json` | Coulomb-counter state and learned capacity |
 | `/opt/battery-monitor/power-off-on-halt.sh` | Pi 5 bootloader POWER_OFF_ON_HALT helper (via sudo) |
 
-## Advanced: Hardware Power Tuning
+## Display compatibility
 
-The power saver settings in this app control dynamic, runtime behavior — the
-CPU governor and frequency cap change instantly when you unplug/plug in the
-charger, no reboot needed.
+Leave `power_saver.reduce_refresh_rate` off unless you have tested the installed
+display and controller together. BookMac revisions use different controllers,
+and two boards can report the same generic HDMI description. A successful mode
+request does not establish picture quality, wake reliability or controller
+temperature.
 
-For permanent hardware-level power tuning, edit `/boot/firmware/config.txt`
-directly. These settings require a reboot and apply regardless of AC/battery
-state:
+Use the Power Saver preview while you can see the panel. Confirm only if the
+picture is stable. The preview attempts to restore the previous mode after
+12 seconds without confirmation. Check sleep and wake as well. Disable this
+option before swapping a controller or moving a system image to another unit.
+Do not transfer a saved display confirmation between units.
 
-```
-arm_freq=1200        # Absolute CPU ceiling (MHz)
-arm_freq_min=600     # Absolute CPU floor (MHz)
-gpu_freq=300         # GPU max frequency (MHz)
-gpu_freq_min=250     # GPU min frequency (safe floor)
-#over_voltage=-2     # Undervolt by 50mV (saves ~100-200mW, risk of instability)
-dtoverlay=disable-bt # Kernel-level Bluetooth disable (saves ~10-20mW)
-```
+The tray can reapply a confirmed 30 Hz mode at startup when the display
+description matches, including on AC. Version 2.4.0 does not switch refresh
+rates when an emulator starts or exits. Disabling the option requests 60 Hz.
 
-Safe ranges for Raspberry Pi 5: CPU 600–2400 MHz, GPU 250–500 MHz,
-over_voltage -2 to +2 (each step is 25mV, negative values below -2 risk
-lockups under load).
+## CPU policies
 
-These hardware caps define the envelope within which the dynamic power saver
-operates. For example, if `arm_freq=1200` is set in config.txt, the "CPU max
-on AC" dropdown in Settings will cap at 1200 MHz instead of 2400 MHz.
+The tray applies CPU and radio settings on recognized power-source changes.
+The boot service continues battery monitoring and shutdown protection without
+the tray. On systems using the generic Linux `powersave` governor the CPU may
+stay at its minimum frequency under load. For responsive emulation, test a
+dynamic governor such as `ondemand` before imposing a frequency cap. Firmware
+frequency limits still apply on both AC and battery.
 
 ## Running the tests
 
@@ -275,8 +293,8 @@ listed in the [installation guide](docs/install.md#system-packages).
 /usr/bin/python3 -B -m unittest discover -s tests -v
 ```
 
-The 17 tests in 2.3.2 run without a UPS or desktop session. They simulate
-shutdown requests, so the log includes expected shutdown failures. Check
+The tests run without a UPS or desktop session. They simulate shutdown requests
+and direct both status files to temporary storage. Check
 for a final `OK`. The PiPower 5 regression test starts with a near-empty
 saved estimate and verifies that 8.276 V at +196 mA produces 91% while
 charging. It also checks that restarting preserves the corrected estimate.
